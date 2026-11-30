@@ -1,0 +1,149 @@
+/* ==========================================================================
+   智能硬件数据平台 — 统一视觉设计令牌（浅色 / 深色双模式）
+   设计语言参考 art-design-pro（清晰留白、微阴影卡片、高对比度可读性）
+   与 nodemcu-dht11（温湿度双语义色、实时状态灯、紧凑诊断信息）。
+   ========================================================================== */
+
+:root {
+  --bg-page: #f3f6fb;
+  --bg-card: #ffffff;
+  --bg-card-subtle: #f8fafc;
+  --bg-header: rgba(255, 255, 255, 0.88);
+  --border-color: #e5eaf3;
+  --border-subtle: #eef2f7;
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #94a3b8;
+
+  --brand-primary: #2563eb;
+  --brand-soft: rgba(37, 99, 235, 0.1);
+  --temp-accent: #f97316;
+  --temp-soft: rgba(249, 115, 22, 0.12);
+  --hum-accent: #0ea5e9;
+  --hum-soft: rgba(14, 165, 233, 0.12);
+  --online-accent: #10b981;
+  --online-soft: rgba(16, 185, 129, 0.12);
+  --offline-accent: #ef4444;
+  --offline-soft: rgba(239, 68, 68, 0.12);
+
+  --radius-lg: 16px;
+  --radius-md: 12px;
+  --radius-sm: 8px;
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px -12px rgba(15, 23, 42, 0.08);
+  --shadow-card-hover: 0 4px 12px rgba(15, 23, 42, 0.06), 0 14px 32px -14px rgba(15, 23, 42, 0.14);
+
+  --el-color-primary: #2563eb;
+  --el-border-radius-base: 8px;
+}
+
+/* 深色模式：覆盖页面表面、文字、边框与 Element Plus 语义变量，保证组件真正可用 */
+html.dark {
+  --bg-page: #0b1120;
+  --bg-card: #121b2e;
+  --bg-card-subtle: #17223a;
+  --bg-header: rgba(18, 27, 46, 0.88);
+  --border-color: #22304b;
+  --border-subtle: #1b2740;
+
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+
+  --brand-primary: #3b82f6;
+  --brand-soft: rgba(59, 130, 246, 0.18);
+  --temp-accent: #fb923c;
+  --temp-soft: rgba(251, 146, 60, 0.16);
+  --hum-accent: #38bdf8;
+  --hum-soft: rgba(56, 189, 248, 0.16);
+  --online-accent: #34d399;
+  --online-soft: rgba(52, 211, 153, 0.16);
+  --offline-accent: #f87171;
+  --offline-soft: rgba(248, 113, 113, 0.16);
+
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 28px -12px rgba(0, 0, 0, 0.55);
+  --shadow-card-hover: 0 6px 18px rgba(0, 0, 0, 0.4), 0 16px 36px -14px rgba(0, 0, 0, 0.65);
+
+  --el-bg-color: #121b2e;
+  --el-bg-color-overlay: #17223a;
+  --el-fill-color-blank: #121b2e;
+  --el-fill-color-light: #1a2640;
+  --el-border-color: #263554;
+  --el-border-color-light: #202e4a;
+  --el-border-color-lighter: #1d2a44;
+  --el-text-color-primary: #f1f5f9;
+  --el-text-color-regular: #cbd5e1;
+  --el-text-color-secondary: #94a3b8;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background-color: var(--bg-page);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei',
+    'Helvetica Neue', Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  transition: background-color 0.25s ease, color 0.25s ease;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.panel-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.25s ease;
+}
+
+.panel-card:hover {
+  box-shadow: var(--shadow-card-hover);
+}
+
+.pulse-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  position: relative;
+}
+
+.pulse-dot.online {
+  background: var(--online-accent);
+  box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.5);
+  animation: pulse-ring 2s infinite;
+}
+
+.pulse-dot.offline {
+  background: var(--offline-accent);
+}
+
+@keyframes pulse-ring {
+  0% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.45);
+  }
+  70% {
+    box-shadow: 0 0 0 7px rgba(16, 185, 129, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0);
+  }
+}
+
+/* 优化 Element Plus 表格在深色/浅色下的边框与表头层次 */
+.el-table {
+  --el-table-border-color: var(--border-subtle);
+  --el-table-header-bg-color: var(--bg-card-subtle);
+  --el-table-row-hover-bg-color: var(--brand-soft);
+  --el-table-bg-color: transparent;
+  --el-table-tr-bg-color: transparent;
+}

@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""
+智能硬件数据平台 — DHT11 模拟设备上报程序（第 1 阶段 MVP）
+
+功能说明：
+1. 默认通过 MQTT 向主题 device/{deviceId}/telemetry 发送 JSON 温湿度数据；
+   当 MQTT Broker 不可用时，支持通过 --mode http 切换至后端 HTTP 备用上报接口。
+2. 模拟真实室内 DHT11 温湿度变化：
+   - 温度在 22.0~28.0℃ 之间缓慢随机漂移（带均值回归，避免贴边）；
+   - 湿度在 45.0~65.0% 之间缓慢随机漂移；
+   - 约每 10 分钟（默认 600 秒）制造一次可控小尖峰，为第 2 阶段告警灵敏度验证留出特征数据。
+3. 支持 MQTT 断线自动重连，每次上报输出一行结构化日志。
+"""
+
+import argparse
+import json
+import os
+import random
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+
+import paho.mqtt.client as mqtt
+
+
+class Dht11SensorModel:
+    """DHT11 温湿度漂移 + 周期小尖峰模拟模型。"""
+
+    def __init__(self, spike_interval_sec: int = 600, seed: int | None = None):
+        self.rng = random.Random(seed)
+        self.temp = 25.0
+        self.hum = 55.0
+        self.spike_interval_sec = max(0, spike_interval_sec)
+        self.next_spike_at = time.monotonic() + self._next_spike_delay() if self.spike_interval_sec > 0 else None
+
+    def _next_spike_delay(self) -> float:
+        # 在目标间隔基础上加 ±5% 轻微抖动，使尖峰更贴近真实环境波动
+        jitter = self.rng.uniform(0.95, 1.05)
+        return self.spike_interval_sec * jitter
+
+    def sample(self) -> tuple[float, float, bool]:
+        """生成下一组 (温度, 湿度, 是否尖峰) 读数。"""
+        # 1. 均值回归随机游走：每次变化幅度小，呈现平滑曲线
+        temp_pull = (25.0 - self.temp) * 0.08
+        self.temp = max(22.0, min(28.0, self.temp + temp_pull + self.rng.uniform(-0.25, 0.25)))
+
+        hum_pull = (55.0 - self.hum) * 0.08
+        self.hum = max(45.0, min(65.0, self.hum + hum_pull + self.rng.uniform(-0.6, 0.6)))
+
+        # 2. 约每 10 分钟触发一次单点小尖峰（不影响基线状态）
+        now = time.monotonic()
+        if self.next_spike_at is not None and now >= self.next_spike_at:
+            self.next_spike_at = now + self._next_spike_delay()
+            spike_temp = round(min(42.0, self.temp + self.rng.uniform(6.5, 9.5)), 2)
+            spike_hum = round(min(88.0, self.hum + self.rng.uniform(14.0, 20.0)), 2)
+            return spike_temp, spike_hum, True
+
+        return round(self.temp, 2), round(self.hum, 2), False
+
+
+class MqttPublisher:
+    """带断线自动重连能力的 MQTT 发布客户端。"""
+
+    def __init__(self, host: str, port: int, device_id: str, username: str = "", password: str = ""):
+        self.host = host
+        self.port = port
+        self.device_id = device_id
+        self.connected_event = threading.Event()
+
+        client_id = f"sim-{device_id}-{int(time.time()) % 10000}"
+        self.client = mqtt.Client(
+            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            client_id=client_id,
+            clean_session=True,
+        )
+        if username:
+            self.client.username_pw_set(username, password)
+
+        # 指数退避自动重连（1s ~ 30s），保证 Broker 重启或网络抖动后自动恢复
+        self.client.reconnect_delay_set(min_delay=1, max_delay=30)
+        self.client.on_connect = self._on_connect
+        self.client.on_disconnect = self._on_disconnect
+
+    def _on_connect(self, client, userdata, flags, reason_code, properties):
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if reason_code == 0:
+            self.connected_event.set()
+            print(f"[{ts}] [MQTT] 已连接 Broker {self.host}:{self.port}", flush=True)
+        else:
+            print(f"[{ts}] [MQTT] 连接失败，reason_code={reason_code}", flush=True)
+
+    def _on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
+        self.connected_event.clear()
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if reason_code != 0:
+            print(f"[{ts}] [MQTT] 连接异常断开（reason_code={reason_code}），等待自动重连...", flush=True)
+
+    def start(self):
+        self.client.connect_async(self.host, self.port, keepalive=30)
+        self.client.loop_start()
+        # 启动阶段最多等待 5 秒建立首次连接，超时不退出，继续依赖后台自动重连
+        self.connected_event.wait(timeout=5.0)
+
+    def publish(self, topic: str, payload_json: str) -> tuple[bool, str]:
+        if not self.connected_event.is_set():
+            return False, "DISCONNECTED(等待重连)"
+        info = self.client.publish(topic, payload_json, qos=1)
+        try:
+            info.wait_for_publish(timeout=5.0)
+        except (RuntimeError, ValueError) as exc:
+            return False, f"ERR({exc})"
+        if info.rc == mqtt.MQTT_ERR_SUCCESS:
+            return True, "OK"
+        return False, f"RC={info.rc}"
+
+    def close(self):
+        self.client.loop_stop()
+        try:
+            self.client.disconnect()
+        except Exception:
+            pass
+
+
+def publish_http(url: str, payload_json: str) -> tuple[bool, str]:
+    """HTTP 备用上报链路：使用 Python 标准库 urllib，无额外三方依赖。"""
+    req = urllib.request.Request(
+        url,
+        data=payload_json.encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            return (200 <= resp.status < 300), f"HTTP_{resp.status}"
+    except urllib.error.HTTPError as exc:
+        return False, f"HTTP_{exc.code}"
+    except Exception as exc:
+        return False, f"ERR({exc})"
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="智能硬件数据平台 — DHT11 模拟设备上报程序")
+    parser.add_argument("--device-id", default=os.getenv("DEVICE_ID", "DEV-001"), help="设备编号，默认 DEV-001")
+    parser.add_argument("--host", default=os.getenv("MQTT_HOST", "localhost"), help="MQTT Broker 地址，默认 localhost")
+    parser.add_argument("--port", type=int, default=int(os.getenv("MQTT_PORT", "1883")), help="MQTT Broker 端口，默认 1883")
+    parser.add_argument("--username", default=os.getenv("MQTT_USER", ""), help="MQTT 用户名（可选）")
+    parser.add_argument("--password", default=os.getenv("MQTT_PASS", ""), help="MQTT 密码（可选）")
+    parser.add_argument("--interval", type=float, default=float(os.getenv("SIM_INTERVAL", "5")), help="上报间隔（秒），默认 5")
+    parser.add_argument("--spike-interval", type=int, default=int(os.getenv("SIM_SPIKE_INTERVAL", "600")), help="小尖峰触发周期（秒），默认 600（10 分钟）")
+    parser.add_argument("--mode", choices=["mqtt", "http"], default="mqtt", help="上报模式：mqtt（默认）或 http（备用链路）")
+    parser.add_argument("--http-url", default=os.getenv("HTTP_TELEMETRY_URL", "http://localhost:8080/api/telemetry"), help="HTTP 备用上报 URL")
+    parser.add_argument("--count", type=int, default=0, help="总上报条数（0 表示持续运行）")
+    parser.add_argument("--duration", type=int, default=0, help="持续运行时长（秒，0 表示不限时长）")
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    stop_flag = threading.Event()
+
+    def handle_signal(signum, frame):
+        stop_flag.set()
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    topic = f"device/{args.device_id}/telemetry"
+    sensor = Dht11SensorModel(spike_interval_sec=args.spike_interval)
+    publisher = None
+
+    if args.mode == "mqtt":
+        publisher = MqttPublisher(args.host, args.port, args.device_id, args.username, args.password)
+        publisher.start()
+
+    start_mono = time.monotonic()
+    sent_ok = 0
+    sent_fail = 0
+    seq = 0
+
+    print(
+        f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [INIT] 模拟设备启动 "
+        f"mode={args.mode.upper()} device={args.device_id} "
+        f"target={(args.host + ':' + str(args.port) + ' topic=' + topic) if args.mode == 'mqtt' else args.http_url} "
+        f"interval={args.interval}s spike_interval={args.spike_interval}s",
+        flush=True,
+    )
+
+    try:
+        while not stop_flag.is_set():
+            tick_start = time.monotonic()
+            if args.duration > 0 and (tick_start - start_mono) >= args.duration:
+                break
+            if args.count > 0 and seq >= args.count:
+                break
+
+            seq += 1
+            temp, hum, is_spike = sensor.sample()
+            timestamp_ms = int(time.time() * 1000)
+            payload = {
+                "deviceId": args.device_id,
+                "temperature": temp,
+                "humidity": hum,
+                "timestamp": timestamp_ms,
+            }
+            payload_json = json.dumps(payload, ensure_ascii=False)
+
+            if args.mode == "mqtt":
+                ok, status_text = publisher.publish(topic, payload_json)
+            else:
+                ok, status_text = publish_http(args.http_url, payload_json)
+
+            if ok:
+                sent_ok += 1
+            else:
+                sent_fail += 1
+
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            spike_tag = " [SPIKE]" if is_spike else ""
+            print(
+                f"[{now_str}] [{args.mode.upper()}] #{seq} device={args.device_id} "
+                f"temp={temp:.2f}°C hum={hum:.2f}% ts={timestamp_ms} status={status_text}{spike_tag}",
+                flush=True,
+            )
+
+            if args.count > 0 and seq >= args.count:
+                break
+
+            # 按固定节奏扣除本次发送耗时，避免长时间运行后产生显著时间漂移
+            elapsed = time.monotonic() - tick_start
+            sleep_sec = max(0.0, args.interval - elapsed)
+            stop_flag.wait(timeout=sleep_sec)
+    finally:
+        if publisher is not None:
+            publisher.close()
+        total_elapsed = time.monotonic() - start_mono
+        print(
+            f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [STOP] 模拟设备已停止 "
+            f"total={seq} ok={sent_ok} fail={sent_fail} elapsed={total_elapsed:.1f}s",
+            flush=True,
+        )
+
+
+if __name__ == "__main__":
+    main()

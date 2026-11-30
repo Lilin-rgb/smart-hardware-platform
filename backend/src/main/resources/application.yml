@@ -1,0 +1,53 @@
+server:
+  port: ${SERVER_PORT:8080}
+
+spring:
+  application:
+    name: smart-hardware-backend
+  # 统一 JSON 序列化时区为东八区，避免前端解析时间偏移
+  jackson:
+    time-zone: Asia/Shanghai
+    date-format: yyyy-MM-dd HH:mm:ss
+  # MySQL 8 连接配置（全部通过环境变量注入，代码中不写死任何真实密码）
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://${DB_HOST:localhost}:${DB_PORT:3306}/${DB_NAME:smart_hardware}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    username: ${DB_USER:iot}
+    password: ${DB_PASS:}
+    hikari:
+      minimum-idle: 2
+      maximum-pool-size: 10
+      connection-timeout: 10000
+  # Redis 连接配置（第 1 阶段仅验证连通性，不启用缓存逻辑）
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASS:}
+      timeout: 3000ms
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    banner: false
+
+# MQTT Broker 配置（本地默认连 Mosquitto 1883，Windows Docker 版连 EMQX 1883）
+mqtt:
+  enabled: ${MQTT_ENABLED:true}
+  host: ${MQTT_HOST:localhost}
+  port: ${MQTT_PORT:1883}
+  username: ${MQTT_USER:}
+  password: ${MQTT_PASS:}
+  client-id: ${MQTT_CLIENT_ID:smart-hardware-backend}
+  topic: ${MQTT_TOPIC:device/+/telemetry}
+  keep-alive-seconds: 30
+  connection-timeout-seconds: 10
+
+# 设备在线判定阈值（秒）：超过 90 秒无上报即判为 offline
+platform:
+  device-offline-seconds: ${DEVICE_OFFLINE_SECONDS:90}
+
+logging:
+  level:
+    com.hardware.platform: INFO

@@ -1,0 +1,38 @@
+# 环境变量与本地密钥（严禁提交）
+.env
+.env.local
+.env.*.local
+
+# Java / Maven 构建产物
+backend/target/
+target/
+*.jar
+*.war
+*.class
+
+# Node / Vue 前端产物
+frontend/node_modules/
+node_modules/
+frontend/dist/
+dist/
+.vite/
+
+# Python 虚拟环境与缓存
+simulator/.venv/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# 日志与临时文件
+*.log
+logs/
+*.pid
+*.tmp
+
+# IDE 与操作系统文件
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
