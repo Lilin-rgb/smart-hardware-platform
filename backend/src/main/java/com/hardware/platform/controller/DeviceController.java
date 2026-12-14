@@ -2,30 +2,40 @@ package com.hardware.platform.controller;
 
 import com.hardware.platform.common.ApiResponse;
 import com.hardware.platform.common.DateTimeParser;
+import com.hardware.platform.dto.DeviceCreateRequest;
 import com.hardware.platform.dto.DeviceLatestVO;
+import com.hardware.platform.dto.DeviceUpdateRequest;
 import com.hardware.platform.dto.DeviceVO;
 import com.hardware.platform.entity.Telemetry;
+import com.hardware.platform.service.DeviceService;
 import com.hardware.platform.service.TelemetryService;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 /**
- * 设备与历史数据查询接口。
+ * 设备管理与历史数据查询接口。
  */
 @RestController
 @RequestMapping("/api/devices")
 public class DeviceController {
 
     private final TelemetryService telemetryService;
+    private final DeviceService deviceService;
 
-    public DeviceController(TelemetryService telemetryService) {
+    public DeviceController(TelemetryService telemetryService, DeviceService deviceService) {
         this.telemetryService = telemetryService;
+        this.deviceService = deviceService;
     }
 
     /**
@@ -34,6 +44,33 @@ public class DeviceController {
     @GetMapping
     public ApiResponse<List<DeviceVO>> listDevices() {
         return ApiResponse.ok(telemetryService.listDevices());
+    }
+
+    /**
+     * 新增设备（deviceId 全局唯一，deviceId 与 name 均不可为空）。
+     */
+    @PostMapping
+    public ApiResponse<DeviceVO> createDevice(@RequestBody DeviceCreateRequest request) {
+        return ApiResponse.ok(deviceService.createDevice(request));
+    }
+
+    /**
+     * 编辑设备名称与部署位置。
+     */
+    @PutMapping("/{deviceId}")
+    public ApiResponse<DeviceVO> updateDevice(
+            @PathVariable("deviceId") String deviceId,
+            @RequestBody DeviceUpdateRequest request) {
+        return ApiResponse.ok(deviceService.updateDevice(deviceId, request));
+    }
+
+    /**
+     * 删除设备（存在历史遥测数据时拒绝删除并明确返回原因）。
+     */
+    @DeleteMapping("/{deviceId}")
+    public ApiResponse<Map<String, String>> deleteDevice(@PathVariable("deviceId") String deviceId) {
+        deviceService.deleteDevice(deviceId);
+        return ApiResponse.ok(Map.of("deletedDeviceId", deviceId.trim()));
     }
 
     /**

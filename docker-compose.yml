@@ -1,8 +1,10 @@
 # =============================================================================
-# 智能硬件数据平台 — Windows / Docker 基础设施编排（EMQX + MySQL 8 + Redis 7）
+# 智能硬件数据平台 — 全套服务一键 Docker Compose 编排
+# 包含：MySQL 8 + Redis 7 + MQTT Broker (EMQX 5.8) + Spring Boot 后端 + Vue 3 前端
 # 使用方式：
-#   1. 复制 .env.example 为 .env 并填写数据库密码（切勿提交 .env）
-#   2. 执行：docker compose up -d
+#   1. cp .env.example .env 并填写所有 <your-...-password> 占位密码（切勿提交 .env）
+#   2. docker compose up -d --build
+#   3. 访问看板：http://localhost:${FRONTEND_PORT:-5173}
 # =============================================================================
 
 services:
@@ -16,7 +18,7 @@ services:
       MYSQL_DATABASE: ${DB_NAME:-smart_hardware}
       MYSQL_USER: ${DB_USER:-iot}
       MYSQL_PASSWORD: ${DB_PASS:?请在根目录 .env 中设置 DB_PASS}
-      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASS:-${DB_PASS:?请在根目录 .env 中设置 DB_PASS}}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASS:?请在根目录 .env 中设置 DB_ROOT_PASS}
       TZ: Asia/Shanghai
     command:
       - --character-set-server=utf8mb4
@@ -25,11 +27,14 @@ services:
     volumes:
       - mysql_data:/var/lib/mysql
       - ./backend/src/main/resources/db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    networks:
+      - sh-net
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p$$MYSQL_ROOT_PASSWORD"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
       interval: 10s
       timeout: 5s
-      retries: 10
+      retries: 12
+      start_period: 20s
 
   redis:
     image: redis:7-alpine
@@ -37,14 +42,32 @@ services:
     restart: unless-stopped
     ports:
       - "${REDIS_PORT:-6379}:6379"
-    command: ["redis-server", "--appendonly", "yes"]
+    environment:
+      REDIS_PASS: ${REDIS_PASS:-}
+      TZ: Asia/Shanghai
+    command:
+      - sh
+      - -c
+      - >
+        if [ -n "$$REDIS_PASS" ]; then
+          exec redis-server --appendonly yes --requirepass "$$REDIS_PASS";
+        else
+          exec redis-server --appendonly yes;
+        fi
     volumes:
       - redis_data:/data
+    networks:
+      - sh-net
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test:
+        [
+          "CMD-SHELL",
+          "if [ -n \"$$REDIS_PASS\" ]; then REDISCLI_AUTH=\"$$REDIS_PASS\" redis-cli ping; else redis-cli ping; fi | grep -q PONG"
+        ]
       interval: 10s
       timeout: 3s
-      retries: 5
+      retries: 6
+      start_period: 5s
 
   emqx:
     image: emqx/emqx:5.8
@@ -53,16 +76,105 @@ services:
     ports:
       - "${MQTT_PORT:-1883}:1883"     # MQTT TCP 端口（硬件/模拟器/后端连接）
       - "8083:8083"                   # MQTT over WebSocket
-      - "18083:18083"                 # EMQX Web 管理控制台（首次登录默认账号见官方文档）
+      - "18083:18083"                 # EMQX Web 管理控制台
     environment:
       TZ: Asia/Shanghai
+      EMQX_DASHBOARD__DEFAULT_USERNAME: ${EMQX_DASHBOARD_USER:-admin}
+      EMQX_DASHBOARD__DEFAULT_PASSWORD: ${EMQX_DASHBOARD_PASS:?请在根目录 .env 中设置 EMQX_DASHBOARD_PASS}
     volumes:
       - emqx_data:/opt/emqx/data
+    networks:
+      - sh-net
     healthcheck:
       test: ["CMD", "/opt/emqx/bin/emqx", "ctl", "status"]
       interval: 15s
       timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: sh-backend
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      emqx:
+        condition: service_healthy
+    ports:
+      - "${BACKEND_PORT:-8080}:8080"
+    environment:
+      TZ: Asia/Shanghai
+      SERVER_PORT: 8080
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_NAME: ${DB_NAME:-smart_hardware}
+      DB_USER: ${DB_USER:-iot}
+      DB_PASS: ${DB_PASS:?请在根目录 .env 中设置 DB_PASS}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASS: ${REDIS_PASS:-}
+      MQTT_ENABLED: ${MQTT_ENABLED:-true}
+      MQTT_HOST: emqx
+      MQTT_PORT: 1883
+      MQTT_USER: ${MQTT_USER:-}
+      MQTT_PASS: ${MQTT_PASS:-}
+      MQTT_CLIENT_ID: ${MQTT_CLIENT_ID:-smart-hardware-backend}
+      MQTT_TOPIC: ${MQTT_TOPIC:-device/+/telemetry}
+      DEVICE_OFFLINE_SECONDS: ${DEVICE_OFFLINE_SECONDS:-90}
+      CACHE_LATEST_TTL_SECONDS: ${CACHE_LATEST_TTL_SECONDS:-60}
+      ALERT_TEMP_MIN: ${ALERT_TEMP_MIN:-0}
+      ALERT_TEMP_MAX: ${ALERT_TEMP_MAX:-35}
+      ALERT_TEMP_CRITICAL_DELTA: ${ALERT_TEMP_CRITICAL_DELTA:-5}
+      ALERT_HUM_MIN: ${ALERT_HUM_MIN:-20}
+      ALERT_HUM_MAX: ${ALERT_HUM_MAX:-85}
+      ALERT_HUM_CRITICAL_DELTA: ${ALERT_HUM_CRITICAL_DELTA:-5}
+      ALERT_CONSECUTIVE_COUNT: ${ALERT_CONSECUTIVE_COUNT:-3}
+      ALERT_COOLDOWN_MINUTES: ${ALERT_COOLDOWN_MINUTES:-10}
+      ANOMALY_ENABLED: ${ANOMALY_ENABLED:-true}
+      ANOMALY_WINDOW_SIZE: ${ANOMALY_WINDOW_SIZE:-100}
+      ANOMALY_MIN_SAMPLES: ${ANOMALY_MIN_SAMPLES:-20}
+      ANOMALY_SIGMA_MULTIPLIER: ${ANOMALY_SIGMA_MULTIPLIER:-3.0}
+      ANOMALY_IFOREST_ENABLED: ${ANOMALY_IFOREST_ENABLED:-true}
+      ANOMALY_IFOREST_TREES: ${ANOMALY_IFOREST_TREES:-64}
+      ANOMALY_IFOREST_SUBSAMPLE: ${ANOMALY_IFOREST_SUBSAMPLE:-128}
+      ANOMALY_IFOREST_THRESHOLD: ${ANOMALY_IFOREST_THRESHOLD:-0.65}
+    networks:
+      - sh-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/api/system/status | grep -q '\"code\":0'"]
+      interval: 15s
+      timeout: 5s
       retries: 10
+      start_period: 30s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: sh-frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_PORT:-5173}:80"
+    networks:
+      - sh-net
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:80/"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+networks:
+  sh-net:
+    driver: bridge
 
 volumes:
   mysql_data:

@@ -1,17 +1,23 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
-import type { TelemetryRecord } from '@/api/telemetry'
+import type { AnomalyRecord, TelemetryRecord } from '@/api/telemetry'
 
 export type RangePreset = '1h' | '6h' | '24h' | 'custom'
 
-const props = defineProps<{
-  records: TelemetryRecord[]
-  rangePreset: RangePreset
-  customRange: [string, string] | null
-  isDark: boolean
-  loading: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    records: TelemetryRecord[]
+    anomalies?: AnomalyRecord[]
+    rangePreset: RangePreset
+    customRange: [string, string] | null
+    isDark: boolean
+    loading: boolean
+  }>(),
+  {
+    anomalies: () => []
+  }
+)
 
 const emit = defineEmits<{
   (e: 'change-preset', preset: RangePreset): void
@@ -23,15 +29,44 @@ const chartContainer = ref<HTMLDivElement | null>(null)
 let chartInstance: echarts.ECharts | null = null
 let resizeObserver: ResizeObserver | null = null
 
+function methodZh(method: string): string {
+  if (method === 'BOTH') return '3σ + 孤立森林'
+  if (method === 'ISOLATION_FOREST') return '孤立森林'
+  return '固定 3σ'
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+const matchedAnomalyCount = computed(() => {
+  if (!props.anomalies.length || !props.records.length) return 0
+  const byTime = new Set(props.records.map((r) => r.recordedAt))
+  const byId = new Set(props.records.map((r) => r.id))
+  return props.anomalies.filter(
+    (a) => (a.telemetryId != null && byId.has(a.telemetryId)) || byTime.has(a.recordedAt)
+  ).length
+})
+
 function renderChart() {
   if (!chartInstance) return
 
   const dark = props.isDark
-  const textColor = dark ? '#94a3b8' : '#64748b'
-  const gridLineColor = dark ? 'rgba(148, 163, 184, 0.14)' : 'rgba(148, 163, 184, 0.22)'
-  const tooltipBg = dark ? 'rgba(15, 23, 42, 0.94)' : 'rgba(255, 255, 255, 0.96)'
-  const tooltipBorder = dark ? '#334155' : '#e2e8f0'
-  const tooltipText = dark ? '#f1f5f9' : '#0f172a'
+  const textColor = dark ? '#98989d' : '#86868b'
+  const gridLineColor = dark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)'
+  const tooltipBg = dark ? 'rgba(28, 28, 30, 0.9)' : 'rgba(255, 255, 255, 0.92)'
+  const tooltipBorder = dark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(0, 0, 0, 0.08)'
+  const tooltipText = dark ? '#f5f5f7' : '#1d1d1f'
+  const axisPointerColor = dark ? 'rgba(255, 255, 255, 0.24)' : 'rgba(0, 0, 0, 0.16)'
+  const tempColor = '#ff9500'
+  const humColor = dark ? '#64d2ff' : '#0a84ff'
+  const anomalyColor = dark ? '#ff6961' : '#ff3b30'
+  const tempAreaColor = dark ? 'rgba(255, 149, 0, 0.12)' : 'rgba(255, 149, 0, 0.1)'
+  const humAreaColor = dark ? 'rgba(100, 210, 255, 0.12)' : 'rgba(10, 132, 255, 0.09)'
 
   const times = props.records.map((r) => {
     // 展示 HH:mm:ss 或 MM-DD HH:mm，兼顾短周期与 24h 曲线可读性
@@ -39,6 +74,33 @@ function renderChart() {
   })
   const temps = props.records.map((r) => r.temperature)
   const hums = props.records.map((r) => r.humidity)
+
+  // 将异常检测结果与当前历史采样点按 telemetryId 或 recordedAt 对齐，便于曲线打点标注
+  const anomalyByTelemetryId = new Map<number, AnomalyRecord>()
+  const anomalyByTime = new Map<string, AnomalyRecord>()
+  for (const a of props.anomalies) {
+    if (a.telemetryId != null) {
+      anomalyByTelemetryId.set(a.telemetryId, a)
+    }
+    anomalyByTime.set(a.recordedAt, a)
+  }
+
+  const anomalyByIndex = new Map<number, AnomalyRecord>()
+  const tempAnomalyPoints: [number, number][] = []
+  const humAnomalyPoints: [number, number][] = []
+
+  props.records.forEach((rec, idx) => {
+    const matched = anomalyByTelemetryId.get(rec.id) ?? anomalyByTime.get(rec.recordedAt)
+    if (!matched) return
+    anomalyByIndex.set(idx, matched)
+    if (matched.metric === 'humidity') {
+      humAnomalyPoints.push([idx, rec.humidity])
+    } else {
+      tempAnomalyPoints.push([idx, rec.temperature])
+    }
+  })
+
+  const hasAnyAnomalies = tempAnomalyPoints.length > 0 || humAnomalyPoints.length > 0
 
   const option: echarts.EChartsOption = {
     animationDuration: 350,
@@ -48,21 +110,61 @@ function renderChart() {
       borderColor: tooltipBorder,
       borderWidth: 1,
       textStyle: { color: tooltipText, fontSize: 13 },
+      extraCssText:
+        'backdrop-filter: blur(20px) saturate(180%); -webkit-backdrop-filter: blur(20px) saturate(180%); border-radius: 12px; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12); max-width: 340px; white-space: normal;',
       axisPointer: {
         type: 'cross',
-        lineStyle: { color: dark ? '#475569' : '#cbd5e1' }
+        lineStyle: { color: axisPointerColor }
+      },
+      formatter: (params: unknown) => {
+        const list = Array.isArray(params) ? params : [params]
+        if (list.length === 0) return ''
+        const first = list[0] as { dataIndex?: number; axisValueLabel?: string }
+        const idx = typeof first.dataIndex === 'number' ? first.dataIndex : -1
+        const rec = idx >= 0 ? props.records[idx] : undefined
+        const header = rec ? rec.recordedAt : (first.axisValueLabel ?? '')
+
+        const lines: string[] = [
+          `<div style="font-weight:600;margin-bottom:6px;font-variant-numeric:tabular-nums;">${escapeHtml(header)}</div>`
+        ]
+        if (rec) {
+          lines.push(
+            `<div style="display:flex;justify-content:space-between;gap:14px;">` +
+              `<span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${tempColor};margin-right:6px;"></span>温度</span>` +
+              `<strong style="font-variant-numeric:tabular-nums;">${Number(rec.temperature).toFixed(2)} °C</strong>` +
+              `</div>`
+          )
+          lines.push(
+            `<div style="display:flex;justify-content:space-between;gap:14px;margin-top:2px;">` +
+              `<span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${humColor};margin-right:6px;"></span>湿度</span>` +
+              `<strong style="font-variant-numeric:tabular-nums;">${Number(rec.humidity).toFixed(2)} %RH</strong>` +
+              `</div>`
+          )
+        }
+        const anomaly = idx >= 0 ? anomalyByIndex.get(idx) : undefined
+        if (anomaly) {
+          lines.push(
+            `<div style="margin-top:8px;padding-top:6px;border-top:1px solid ${tooltipBorder};color:${anomalyColor};font-size:12px;line-height:1.45;">` +
+              `<div style="font-weight:600;margin-bottom:2px;">异常点（${escapeHtml(methodZh(anomaly.method))}）</div>` +
+              `<div style="color:${tooltipText};opacity:0.88;">${escapeHtml(anomaly.reason)}</div>` +
+              `</div>`
+          )
+        }
+        return lines.join('')
       }
     },
+    // 图例顶部居中独立占位，配合 grid.top=64 与双 Y 轴轴名彻底分离，避免与右 Y 轴「湿度 (%RH)」重叠
     legend: {
-      top: 4,
-      right: 12,
+      top: 2,
+      left: 'center',
+      itemGap: 20,
       textStyle: { color: textColor, fontSize: 12 },
-      data: ['温度 (°C)', '湿度 (%RH)']
+      data: hasAnyAnomalies ? ['温度 (°C)', '湿度 (%RH)', '异常点'] : ['温度 (°C)', '湿度 (%RH)']
     },
     grid: {
-      top: 42,
-      left: 52,
-      right: 54,
+      top: 64,
+      left: 58,
+      right: 64,
       bottom: props.records.length > 40 ? 52 : 30
     },
     xAxis: {
@@ -76,7 +178,8 @@ function renderChart() {
       {
         type: 'value',
         name: '温度 (°C)',
-        nameTextStyle: { color: '#f97316', fontSize: 12, padding: [0, 0, 0, 8] },
+        nameGap: 16,
+        nameTextStyle: { color: tempColor, fontSize: 12, align: 'left', padding: [0, 0, 0, -24] },
         scale: true,
         axisLabel: { color: textColor, formatter: '{value}°' },
         splitLine: { lineStyle: { color: gridLineColor, type: 'dashed' } }
@@ -84,7 +187,8 @@ function renderChart() {
       {
         type: 'value',
         name: '湿度 (%RH)',
-        nameTextStyle: { color: '#0ea5e9', fontSize: 12, padding: [0, 8, 0, 0] },
+        nameGap: 16,
+        nameTextStyle: { color: humColor, fontSize: 12, align: 'right', padding: [0, -24, 0, 0] },
         min: 0,
         max: 100,
         axisLabel: { color: textColor, formatter: '{value}%' },
@@ -100,8 +204,8 @@ function renderChart() {
               height: 18,
               bottom: 6,
               borderColor: 'transparent',
-              backgroundColor: dark ? '#1e293b' : '#f1f5f9',
-              fillerColor: 'rgba(37, 99, 235, 0.2)',
+              backgroundColor: dark ? 'rgba(255, 255, 255, 0.06)' : 'rgba(0, 0, 0, 0.04)',
+              fillerColor: 'rgba(0, 113, 227, 0.15)',
               textStyle: { color: textColor }
             }
           ]
@@ -115,13 +219,10 @@ function renderChart() {
         showSymbol: props.records.length <= 30,
         symbolSize: 6,
         data: temps,
-        itemStyle: { color: '#f97316' },
-        lineStyle: { width: 2.5, color: '#f97316' },
+        itemStyle: { color: tempColor },
+        lineStyle: { width: 2.5, color: tempColor },
         areaStyle: {
-          color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-            { offset: 0, color: 'rgba(249, 115, 22, 0.24)' },
-            { offset: 1, color: 'rgba(249, 115, 22, 0.01)' }
-          ])
+          color: tempAreaColor
         }
       },
       {
@@ -132,15 +233,48 @@ function renderChart() {
         showSymbol: props.records.length <= 30,
         symbolSize: 6,
         data: hums,
-        itemStyle: { color: '#0ea5e9' },
-        lineStyle: { width: 2.5, color: '#0ea5e9' },
+        itemStyle: { color: humColor },
+        lineStyle: { width: 2.5, color: humColor },
         areaStyle: {
-          color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-            { offset: 0, color: 'rgba(14, 165, 233, 0.22)' },
-            { offset: 1, color: 'rgba(14, 165, 233, 0.01)' }
-          ])
+          color: humAreaColor
         }
-      }
+      },
+      ...(hasAnyAnomalies
+        ? [
+            {
+              name: '异常点',
+              type: 'scatter' as const,
+              yAxisIndex: 0,
+              z: 10,
+              symbol: 'diamond',
+              symbolSize: 11,
+              data: tempAnomalyPoints,
+              itemStyle: {
+                color: anomalyColor,
+                borderColor: dark ? '#1c1c1e' : '#ffffff',
+                borderWidth: 2
+              }
+            },
+            ...(humAnomalyPoints.length > 0
+              ? [
+                  {
+                    name: '异常点',
+                    type: 'scatter' as const,
+                    yAxisIndex: 1,
+                    z: 10,
+                    symbol: 'diamond',
+                    symbolSize: 11,
+                    data: humAnomalyPoints,
+                    itemStyle: {
+                      color: anomalyColor,
+                      borderColor: dark ? '#1c1c1e' : '#ffffff',
+                      borderWidth: 2
+                    }
+                  }
+                ]
+              : [])
+          ]
+        : [])
     ]
   }
 
@@ -165,7 +299,7 @@ onBeforeUnmount(() => {
 })
 
 watch(
-  () => [props.records, props.isDark, props.rangePreset],
+  () => [props.records, props.anomalies, props.isDark, props.rangePreset],
   () => renderChart(),
   { deep: false }
 )
@@ -185,6 +319,9 @@ const presets: { key: RangePreset; label: string }[] = [
         <h2 class="section-title">温湿度历史趋势曲线</h2>
         <span class="section-sub tabular-nums">
           双轴实时监测 · 当前区间共 {{ records.length }} 个采样点
+          <template v-if="matchedAnomalyCount > 0">
+            · <strong class="anomaly-sub-accent">标记 {{ matchedAnomalyCount }} 个异常点</strong>
+          </template>
         </span>
       </div>
 
@@ -231,7 +368,7 @@ const presets: { key: RangePreset; label: string }[] = [
 
 <style scoped>
 .chart-card {
-  padding: 20px 22px;
+  padding: 22px 24px;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -248,13 +385,19 @@ const presets: { key: RangePreset; label: string }[] = [
 .section-title {
   margin: 0;
   font-size: 16px;
-  font-weight: 700;
+  font-weight: 600;
+  letter-spacing: -0.015em;
   color: var(--text-primary);
 }
 
 .section-sub {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-muted);
+}
+
+.anomaly-sub-accent {
+  color: var(--danger-accent);
+  font-weight: 600;
 }
 
 .range-controls {
@@ -267,7 +410,7 @@ const presets: { key: RangePreset; label: string }[] = [
 .preset-group {
   display: inline-flex;
   padding: 3px;
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   background: var(--bg-card-subtle);
   border: 1px solid var(--border-subtle);
 }
@@ -276,12 +419,14 @@ const presets: { key: RangePreset; label: string }[] = [
   border: none;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
   padding: 6px 12px;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
-  transition: all 0.2s ease;
+  transition: background-color 0.18s var(--ease-apple),
+    color 0.18s var(--ease-apple),
+    box-shadow 0.18s var(--ease-apple);
 }
 
 .preset-btn:hover {
@@ -289,10 +434,10 @@ const presets: { key: RangePreset; label: string }[] = [
 }
 
 .preset-btn.active {
-  background: var(--bg-card);
-  color: var(--brand-primary);
+  background: var(--bg-segmented-active);
+  color: var(--text-segmented-active);
   font-weight: 600;
-  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.12);
+  box-shadow: var(--shadow-segmented);
 }
 
 .custom-picker {
@@ -305,7 +450,7 @@ const presets: { key: RangePreset; label: string }[] = [
 .chart-stage {
   position: relative;
   width: 100%;
-  height: 360px;
+  height: 370px;
 }
 
 .chart-canvas {
@@ -328,7 +473,7 @@ const presets: { key: RangePreset; label: string }[] = [
 
 @media (max-width: 640px) {
   .chart-stage {
-    height: 290px;
+    height: 300px;
   }
 }
 </style>

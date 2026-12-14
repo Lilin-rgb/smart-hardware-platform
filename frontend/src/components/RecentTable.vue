@@ -69,7 +69,7 @@ defineProps<{
 
 <style scoped>
 .table-card {
-  padding: 20px 22px;
+  padding: 22px 24px;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -86,12 +86,13 @@ defineProps<{
 .section-title {
   margin: 0;
   font-size: 16px;
-  font-weight: 700;
+  font-weight: 600;
+  letter-spacing: -0.015em;
   color: var(--text-primary);
 }
 
 .section-sub {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-muted);
 }
 

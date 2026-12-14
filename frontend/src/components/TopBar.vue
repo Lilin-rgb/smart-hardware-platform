@@ -5,6 +5,7 @@ defineProps<{
   devices: DeviceItem[]
   selectedDeviceId: string
   systemStatus: SystemStatus | null
+  unresolvedAlertCount: number
   apiError: string | null
   isDark: boolean
 }>()
@@ -12,6 +13,7 @@ defineProps<{
 const emit = defineEmits<{
   (e: 'update:selectedDeviceId', value: string): void
   (e: 'toggle-theme'): void
+  (e: 'jump-alerts'): void
 }>()
 </script>
 
@@ -31,8 +33,21 @@ const emit = defineEmits<{
         </div>
       </div>
 
-      <!-- 右侧：设备选择器 + MQTT 状态灯 + 深浅色切换 -->
+      <!-- 右侧：未处理告警角标 + 设备选择器 + MQTT 状态灯 + 深浅色切换 -->
       <div class="controls">
+        <button
+          v-if="unresolvedAlertCount > 0"
+          type="button"
+          class="alert-pill"
+          title="查看未处理告警"
+          @click="emit('jump-alerts')"
+        >
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v4m0 4h.01M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+          </svg>
+          <span class="tabular-nums">{{ unresolvedAlertCount }} 条未处理告警</span>
+        </button>
+
         <el-select
           :model-value="selectedDeviceId"
           placeholder="选择监控设备"
@@ -146,9 +161,12 @@ const emit = defineEmits<{
   position: sticky;
   top: 0;
   z-index: 30;
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
   background: var(--bg-header);
   border-bottom: 1px solid var(--border-color);
+  transition: background-color 0.22s var(--ease-apple),
+    border-color 0.22s var(--ease-apple);
 }
 
 .topbar-inner {
@@ -171,31 +189,33 @@ const emit = defineEmits<{
 .brand-icon {
   width: 40px;
   height: 40px;
-  border-radius: 12px;
-  background: linear-gradient(135deg, #2563eb, #0ea5e9);
+  border-radius: var(--radius-md);
+  background: #0071e3;
   color: #ffffff;
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 6px 16px -6px rgba(37, 99, 235, 0.6);
+  box-shadow: 0 4px 14px rgba(0, 113, 227, 0.26);
+  flex-shrink: 0;
 }
 
 .brand-text {
   display: flex;
   flex-direction: column;
+  gap: 1px;
 }
 
 .brand-title {
   margin: 0;
   font-size: 18px;
-  font-weight: 700;
-  letter-spacing: -0.01em;
+  font-weight: 600;
+  letter-spacing: -0.02em;
   color: var(--text-primary);
   line-height: 1.25;
 }
 
 .brand-sub {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-secondary);
 }
 
@@ -227,30 +247,59 @@ const emit = defineEmits<{
   color: var(--text-muted);
 }
 
+.alert-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: var(--danger-accent);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.18s var(--ease-apple),
+    border-color 0.18s var(--ease-apple),
+    transform 0.18s var(--ease-apple);
+}
+
+.alert-pill:hover {
+  border-color: var(--danger-accent);
+  transform: translateY(-1px);
+}
+
 .mqtt-pill {
   display: inline-flex;
   align-items: center;
   gap: 8px;
   height: 34px;
-  padding: 0 12px;
+  padding: 0 13px;
   border-radius: 999px;
-  border: 1px solid var(--border-color);
+  border: 1px solid var(--border-control);
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
-  background: var(--bg-card);
+  background: var(--bg-control);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   color: var(--text-primary);
-  transition: all 0.2s ease;
+  transition: border-color 0.2s var(--ease-apple),
+    background-color 0.2s var(--ease-apple),
+    color 0.2s var(--ease-apple);
 }
 
 .mqtt-pill.is-ok {
-  border-color: rgba(16, 185, 129, 0.35);
+  border-color: var(--online-border);
   background: var(--online-soft);
   color: var(--online-accent);
 }
 
 .mqtt-pill.is-err {
-  border-color: rgba(239, 68, 68, 0.35);
+  border-color: var(--danger-border);
   background: var(--offline-soft);
   color: var(--offline-accent);
 }
@@ -260,18 +309,23 @@ const emit = defineEmits<{
   align-items: center;
   gap: 6px;
   height: 34px;
-  padding: 0 12px;
-  border-radius: 10px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-card);
+  padding: 0 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-control);
+  background: var(--bg-control);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   color: var(--text-primary);
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
-  transition: all 0.2s ease;
+  transition: border-color 0.2s var(--ease-apple),
+    color 0.2s var(--ease-apple),
+    background-color 0.2s var(--ease-apple);
 }
 
 .theme-btn:hover {
+  background: var(--bg-control-hover);
   border-color: var(--brand-primary);
   color: var(--brand-primary);
 }
@@ -285,8 +339,9 @@ const emit = defineEmits<{
 .diag-title {
   font-size: 14px;
   font-weight: 600;
+  letter-spacing: -0.01em;
   color: var(--text-primary);
-  padding-bottom: 6px;
+  padding-bottom: 8px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -294,7 +349,7 @@ const emit = defineEmits<{
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 12px;
+  font-size: 13px;
   gap: 8px;
 }
 

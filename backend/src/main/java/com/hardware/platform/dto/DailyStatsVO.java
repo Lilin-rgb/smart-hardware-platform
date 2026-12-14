@@ -16,6 +16,8 @@ public class DailyStatsVO {
     private BigDecimal maxHumidity;
     private BigDecimal minHumidity;
     private BigDecimal avgHumidity;
+    private long todayAlertCount;
+    private long unresolvedAlertCount;
 
     public String getDeviceId() {
         return deviceId;
@@ -87,5 +89,21 @@ public class DailyStatsVO {
 
     public void setAvgHumidity(BigDecimal avgHumidity) {
         this.avgHumidity = avgHumidity;
+    }
+
+    public long getTodayAlertCount() {
+        return todayAlertCount;
+    }
+
+    public void setTodayAlertCount(long todayAlertCount) {
+        this.todayAlertCount = todayAlertCount;
+    }
+
+    public long getUnresolvedAlertCount() {
+        return unresolvedAlertCount;
+    }
+
+    public void setUnresolvedAlertCount(long unresolvedAlertCount) {
+        this.unresolvedAlertCount = unresolvedAlertCount;
     }
 }

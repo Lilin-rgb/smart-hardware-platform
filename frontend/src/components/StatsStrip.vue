@@ -45,13 +45,23 @@ function fmt(val: number | null | undefined, suffix: string): string {
         <span class="stat-label">当日平均湿</span>
         <span class="stat-val tabular-nums">{{ fmt(stats?.avgHumidity, ' %') }}</span>
       </div>
+      <div class="stat-divider" />
+      <div class="stat-cell">
+        <span class="stat-label">当日告警 / 未处理</span>
+        <span
+          class="stat-val tabular-nums"
+          :class="(stats?.unresolvedAlertCount ?? 0) > 0 ? 'alert-text' : ''"
+        >
+          {{ stats?.todayAlertCount ?? 0 }} / {{ stats?.unresolvedAlertCount ?? 0 }}
+        </span>
+      </div>
     </div>
   </section>
 </template>
 
 <style scoped>
 .stats-bar {
-  padding: 16px 22px;
+  padding: 18px 24px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -68,12 +78,13 @@ function fmt(val: number | null | undefined, suffix: string): string {
 
 .stats-title {
   font-size: 14px;
-  font-weight: 700;
+  font-weight: 600;
+  letter-spacing: -0.01em;
   color: var(--text-primary);
 }
 
 .stats-date {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-muted);
 }
 
@@ -94,13 +105,14 @@ function fmt(val: number | null | undefined, suffix: string): string {
 }
 
 .stat-label {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-secondary);
 }
 
 .stat-val {
   font-size: 17px;
-  font-weight: 700;
+  font-weight: 600;
+  letter-spacing: -0.015em;
   color: var(--text-primary);
 }
 
@@ -110,6 +122,10 @@ function fmt(val: number | null | undefined, suffix: string): string {
 
 .hum-text {
   color: var(--hum-accent);
+}
+
+.alert-text {
+  color: var(--danger-accent);
 }
 
 .stat-divider {

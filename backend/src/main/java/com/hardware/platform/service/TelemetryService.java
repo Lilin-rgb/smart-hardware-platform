@@ -2,6 +2,8 @@ package com.hardware.platform.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.hardware.platform.common.DateTimeParser;
+import com.hardware.platform.dto.AlertStatsVO;
+import com.hardware.platform.dto.CachedLatestTelemetry;
 import com.hardware.platform.dto.DailyStatsVO;
 import com.hardware.platform.dto.DeviceLatestVO;
 import com.hardware.platform.dto.DeviceVO;
@@ -32,7 +34,8 @@ import java.util.Optional;
  * 遥测核心业务服务：
  * 1. 统一承接 MQTT 订阅与 HTTP 备用接口两条链路的数据入库；
  * 2. 负责数据合法性校验、基于唯一索引的幂等去重、设备心跳更新与 90 秒在线判定；
- * 3. 提供看板所需的最新值、历史曲线、最近记录和当日极值/均值查询。
+ * 3. 数据落库后同步写穿 Redis 最新值缓存（device:{deviceId}:latest）并执行阈值告警判定；
+ * 4. 提供看板所需的最新值（优先走 Redis，异常自动降级 MySQL 并回填）、历史曲线、最近记录和当日统计查询。
  */
 @Service
 public class TelemetryService {
@@ -46,6 +49,9 @@ public class TelemetryService {
     private final TelemetryMapper telemetryMapper;
     private final DeviceMapper deviceMapper;
     private final TelemetryValidator validator;
+    private final LatestTelemetryCache latestCache;
+    private final AlertService alertService;
+    private final AnomalyDetectionService anomalyDetectionService;
     private final Clock clock;
     private final long offlineThresholdSeconds;
 
@@ -53,28 +59,62 @@ public class TelemetryService {
     public TelemetryService(TelemetryMapper telemetryMapper,
                             DeviceMapper deviceMapper,
                             TelemetryValidator validator,
+                            LatestTelemetryCache latestCache,
+                            AlertService alertService,
+                            AnomalyDetectionService anomalyDetectionService,
                             @Value("${platform.device-offline-seconds:90}") long offlineThresholdSeconds) {
-        this(telemetryMapper, deviceMapper, validator, Clock.system(DateTimeParser.DEFAULT_ZONE), offlineThresholdSeconds);
+        this(telemetryMapper, deviceMapper, validator, latestCache, alertService, anomalyDetectionService,
+                Clock.system(DateTimeParser.DEFAULT_ZONE), offlineThresholdSeconds);
     }
 
     /**
-     * 供单元测试注入可控 Clock，精确验证 90 秒在线/离线边界条件。
+     * 兼容第 1 阶段单元测试的构造函数（无需缓存、告警与异常检测依赖）。
      */
     TelemetryService(TelemetryMapper telemetryMapper,
                      DeviceMapper deviceMapper,
                      TelemetryValidator validator,
                      Clock clock,
                      long offlineThresholdSeconds) {
+        this(telemetryMapper, deviceMapper, validator, null, null, null, clock, offlineThresholdSeconds);
+    }
+
+    /**
+     * 兼容第 2 阶段单元测试的构造函数（无需异常检测依赖）。
+     */
+    TelemetryService(TelemetryMapper telemetryMapper,
+                     DeviceMapper deviceMapper,
+                     TelemetryValidator validator,
+                     LatestTelemetryCache latestCache,
+                     AlertService alertService,
+                     Clock clock,
+                     long offlineThresholdSeconds) {
+        this(telemetryMapper, deviceMapper, validator, latestCache, alertService, null, clock, offlineThresholdSeconds);
+    }
+
+    /**
+     * 完整依赖构造函数，供单元测试注入 Mock 缓存、告警服务、异常检测服务与可控 Clock。
+     */
+    TelemetryService(TelemetryMapper telemetryMapper,
+                     DeviceMapper deviceMapper,
+                     TelemetryValidator validator,
+                     LatestTelemetryCache latestCache,
+                     AlertService alertService,
+                     AnomalyDetectionService anomalyDetectionService,
+                     Clock clock,
+                     long offlineThresholdSeconds) {
         this.telemetryMapper = telemetryMapper;
         this.deviceMapper = deviceMapper;
         this.validator = validator;
+        this.latestCache = latestCache;
+        this.alertService = alertService;
+        this.anomalyDetectionService = anomalyDetectionService;
         this.clock = clock;
         this.offlineThresholdSeconds = offlineThresholdSeconds;
     }
 
     /**
      * 核心入库流程（MQTT 与 HTTP 复用）：
-     * 校验 -> 毫秒时间戳转换 -> 写入 telemetry（捕获唯一索引冲突实现幂等去重） -> 更新 device 心跳。
+     * 校验 -> 毫秒时间戳转换 -> 写入 telemetry（唯一索引幂等去重）-> 更新 device 心跳 -> 写穿 Redis -> 触发告警判定。
      */
     public IngestResult ingest(TelemetryPayload payload, String source) {
         Optional<String> validationError = validator.validate(payload);
@@ -104,8 +144,28 @@ public class TelemetryService {
             return IngestResult.duplicate("同一设备相同时间戳已存在，已自动去重");
         }
 
-        // 更新设备在线状态与最后上报时间（若为新设备则自动登记）
+        // 1. 更新设备在线状态与最后上报时间（若为新设备则自动登记）
         deviceMapper.upsertHeartbeat(deviceId, "设备 " + deviceId, "未配置位置", now);
+
+        // 2. 写穿 Redis 最新值缓存（内部已做异常捕获与降级，Redis 宕机不影响主流程）
+        if (latestCache != null) {
+            latestCache.writeThrough(entity);
+        }
+
+        // 3. 执行阈值告警判定（MQTT 与 HTTP 共用同一份防抖+冷却判定逻辑）
+        if (alertService != null) {
+            alertService.evaluate(entity);
+        }
+
+        // 4. 异步执行统计异常检测（固定 3σ + 二维孤立森林；任何异常或线程池拒绝均降级，绝不影响入库主流程）
+        if (anomalyDetectionService != null) {
+            try {
+                anomalyDetectionService.detectAsync(entity);
+            } catch (Exception ex) {
+                log.warn("[异常检测降级] 提交异步异常检测失败，已忽略并保持入库成功: deviceId={}, err={}",
+                        deviceId, ex.getMessage());
+            }
+        }
 
         log.info("[入库成功][{}] deviceId={}, temp={}℃, hum={}%, recordedAt={}",
                 source, deviceId, entity.getTemperature(), entity.getHumidity(), recordedAt);
@@ -135,6 +195,9 @@ public class TelemetryService {
 
     /**
      * 查询每台设备的最新一条遥测数据，并附带前一条数据用于前端趋势箭头对比。
+     * 读策略（Cache-Aside）：
+     * 1. 先读 Redis Key device:{deviceId}:latest；命中直接返回，减少热点轮询对 MySQL 的压力；
+     * 2. 未命中（或 Redis 故障降级）时查询 MySQL 最近 2 条记录，并尝试回填到 Redis（TTL 60 秒）。
      */
     public List<DeviceLatestVO> getLatestForAllDevices() {
         List<Device> devices = deviceMapper.selectList(
@@ -151,17 +214,43 @@ public class TelemetryService {
             vo.setLastSeen(device.getLastSeen());
             vo.setStatus(computeStatus(device.getLastSeen(), now));
 
-            List<Telemetry> latestTwo = telemetryMapper.selectRecentByDevice(device.getDeviceId(), 2);
-            if (!latestTwo.isEmpty()) {
-                Telemetry current = latestTwo.get(0);
-                vo.setTemperature(current.getTemperature());
-                vo.setHumidity(current.getHumidity());
-                vo.setRecordedAt(current.getRecordedAt());
-            }
-            if (latestTwo.size() >= 2) {
-                Telemetry prev = latestTwo.get(1);
-                vo.setPrevTemperature(prev.getTemperature());
-                vo.setPrevHumidity(prev.getHumidity());
+            Optional<CachedLatestTelemetry> cachedOpt = (latestCache != null)
+                    ? latestCache.get(device.getDeviceId())
+                    : Optional.empty();
+
+            if (cachedOpt.isPresent()) {
+                CachedLatestTelemetry cached = cachedOpt.get();
+                vo.setTemperature(cached.getTemperature());
+                vo.setHumidity(cached.getHumidity());
+                vo.setRecordedAt(cached.getRecordedAt());
+                vo.setPrevTemperature(cached.getPrevTemperature());
+                vo.setPrevHumidity(cached.getPrevHumidity());
+            } else {
+                List<Telemetry> latestTwo = telemetryMapper.selectRecentByDevice(device.getDeviceId(), 2);
+                if (!latestTwo.isEmpty()) {
+                    Telemetry current = latestTwo.get(0);
+                    vo.setTemperature(current.getTemperature());
+                    vo.setHumidity(current.getHumidity());
+                    vo.setRecordedAt(current.getRecordedAt());
+
+                    Telemetry prev = latestTwo.size() >= 2 ? latestTwo.get(1) : null;
+                    if (prev != null) {
+                        vo.setPrevTemperature(prev.getTemperature());
+                        vo.setPrevHumidity(prev.getHumidity());
+                    }
+
+                    // 缓存未命中时自动回填 Redis（Redis 不可用时内部仅记 WARN 不影响返回）
+                    if (latestCache != null) {
+                        latestCache.put(device.getDeviceId(), new CachedLatestTelemetry(
+                                device.getDeviceId(),
+                                current.getTemperature(),
+                                current.getHumidity(),
+                                current.getRecordedAt(),
+                                prev != null ? prev.getTemperature() : null,
+                                prev != null ? prev.getHumidity() : null
+                        ));
+                    }
+                }
             }
             list.add(vo);
         }
@@ -207,6 +296,11 @@ public class TelemetryService {
         }
         stats.setDeviceId(deviceId);
         stats.setDate(today.toString());
+        if (alertService != null) {
+            AlertStatsVO alertStats = alertService.getAlertStats(deviceId);
+            stats.setTodayAlertCount(alertStats.getTodayCount());
+            stats.setUnresolvedAlertCount(alertStats.getUnresolvedCount());
+        }
         return stats;
     }
 

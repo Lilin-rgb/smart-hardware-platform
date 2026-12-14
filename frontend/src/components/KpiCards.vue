@@ -182,7 +182,7 @@ const isOnline = computed(() => props.latest?.status === 'online')
 }
 
 .kpi-card {
-  padding: 20px 22px;
+  padding: 22px 24px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -199,19 +199,19 @@ const isOnline = computed(() => props.latest?.status === 'online')
   top: 0;
   left: 0;
   right: 0;
-  height: 3px;
+  height: 2px;
 }
 
 .temp-card::before {
-  background: linear-gradient(90deg, #f97316, #fb923c);
+  background: var(--temp-accent);
 }
 
 .hum-card::before {
-  background: linear-gradient(90deg, #0ea5e9, #38bdf8);
+  background: var(--hum-accent);
 }
 
 .status-card::before {
-  background: linear-gradient(90deg, #10b981, #2563eb);
+  background: var(--online-accent);
 }
 
 .kpi-head {
@@ -230,7 +230,7 @@ const isOnline = computed(() => props.latest?.status === 'online')
 .kpi-icon {
   width: 36px;
   height: 36px;
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -293,10 +293,10 @@ const isOnline = computed(() => props.latest?.status === 'online')
   align-items: center;
   gap: 6px;
   align-self: flex-start;
-  padding: 4px 10px;
+  padding: 4px 11px;
   border-radius: 999px;
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .trend-up {
@@ -339,7 +339,7 @@ const isOnline = computed(() => props.latest?.status === 'online')
   padding: 6px 14px;
   border-radius: 999px;
   font-size: 15px;
-  font-weight: 700;
+  font-weight: 600;
 }
 
 .status-badge-lg.is-online {
@@ -384,7 +384,7 @@ const isOnline = computed(() => props.latest?.status === 'online')
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 12px;
+  font-size: 13px;
   gap: 8px;
 }
 

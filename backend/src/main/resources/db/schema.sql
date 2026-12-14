@@ -1,6 +1,6 @@
 -- =============================================================================
--- 智能硬件数据平台 — 第 1 阶段数据库初始化脚本（MySQL 8.0+）
--- 包含表：device（设备信息）、telemetry（遥测数据）、alert（告警记录，第 2 阶段启用）
+-- 智能硬件数据平台 — 数据库初始化脚本（MySQL 8.0+）
+-- 包含表：device（设备信息）、telemetry（遥测数据）、alert（阈值告警）、anomaly_record（统计异常检测）
 -- =============================================================================
 
 SET NAMES utf8mb4;
@@ -40,22 +40,45 @@ CREATE TABLE IF NOT EXISTS `telemetry` (
   KEY `idx_recorded_at` (`recorded_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='温湿度遥测数据表';
 
--- 3. 告警记录表：第 1 阶段仅建表，第 2 阶段实现阈值判定与告警推送逻辑
+-- 3. 告警记录表：记录温湿度阈值超限告警及处理状态流转（TRIGGERED -> ACKED -> RESOLVED）
 CREATE TABLE IF NOT EXISTS `alert` (
   `id`           BIGINT       NOT NULL AUTO_INCREMENT COMMENT '主键ID',
   `device_id`    VARCHAR(64)  NOT NULL COMMENT '触发告警的设备编号',
   `metric`       VARCHAR(32)  NOT NULL COMMENT '告警指标：temperature / humidity',
   `value`        DECIMAL(6,2) NOT NULL COMMENT '触发时的实际数值',
   `threshold`    DECIMAL(6,2) NOT NULL COMMENT '告警阈值',
-  `level`        VARCHAR(16)  NOT NULL DEFAULT 'warning' COMMENT '告警级别：info / warning / critical',
+  `level`        VARCHAR(16)  NOT NULL DEFAULT 'warning' COMMENT '告警级别：warning / critical',
   `message`      VARCHAR(255) NOT NULL DEFAULT '' COMMENT '告警描述',
-  `status`       VARCHAR(16)  NOT NULL DEFAULT 'open' COMMENT '告警状态：open / resolved',
+  `status`       VARCHAR(16)  NOT NULL DEFAULT 'TRIGGERED' COMMENT '告警状态：TRIGGERED / ACKED / RESOLVED',
   `triggered_at` DATETIME(3)  NOT NULL COMMENT '触发时间',
-  `resolved_at`  DATETIME(3)  NULL DEFAULT NULL COMMENT '恢复时间',
+  `resolved_at`  DATETIME(3)  NULL DEFAULT NULL COMMENT '恢复/解决时间',
   `created_at`   DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '创建时间',
   PRIMARY KEY (`id`),
-  KEY `idx_alert_device_time` (`device_id`, `triggered_at`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='告警记录表（第2阶段启用）';
+  KEY `idx_alert_device_time` (`device_id`, `triggered_at`),
+  KEY `idx_alert_status` (`status`, `triggered_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='告警记录表';
+
+-- 4. 异常检测记录表：记录统计异常（固定 3σ 主方法 + 纯 Java 二维孤立森林）检出结果
+-- 说明：独立于 alert 阈值告警表，避免将单点统计离群发现与人工阈值工单状态机（防抖/冷却/确认解决）混用。
+CREATE TABLE IF NOT EXISTS `anomaly_record` (
+  `id`            BIGINT        NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+  `telemetry_id`  BIGINT        NULL DEFAULT NULL COMMENT '关联遥测记录ID（telemetry.id）',
+  `device_id`     VARCHAR(64)   NOT NULL COMMENT '设备编号',
+  `metric`        VARCHAR(32)   NOT NULL COMMENT '异常维度：temperature / humidity / temp_humidity',
+  `method`        VARCHAR(32)   NOT NULL COMMENT '检出方法：THREE_SIGMA / ISOLATION_FOREST / BOTH',
+  `temperature`   DECIMAL(5,2)  NOT NULL COMMENT '异常点温度（℃）',
+  `humidity`      DECIMAL(5,2)  NOT NULL COMMENT '异常点相对湿度（%RH）',
+  `z_score`       DECIMAL(8,3)  NULL DEFAULT NULL COMMENT '固定 3σ 最大 |Z-score|',
+  `iforest_score` DECIMAL(6,4)  NULL DEFAULT NULL COMMENT '二维孤立森林异常分数（0~1，越高越孤立）',
+  `reason`        VARCHAR(512)  NOT NULL DEFAULT '' COMMENT '异常判定可解释说明（均值/标准差/边界或孤立分数）',
+  `recorded_at`   DATETIME(3)   NOT NULL COMMENT '对应遥测采集时间',
+  `detected_at`   DATETIME(3)   NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '异常检出入库时间',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_anomaly_device_recorded` (`device_id`, `recorded_at`),
+  KEY `idx_anomaly_device_time` (`device_id`, `recorded_at`),
+  KEY `idx_anomaly_method` (`method`, `recorded_at`),
+  KEY `idx_anomaly_recorded_at` (`recorded_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='统计异常检测记录表';
 
 -- 预置一台默认模拟设备，便于看板首次打开即有可选设备
 INSERT IGNORE INTO `device` (`device_id`, `name`, `location`, `status`)

@@ -18,13 +18,13 @@ spring:
       minimum-idle: 2
       maximum-pool-size: 10
       connection-timeout: 10000
-  # Redis 连接配置（第 1 阶段仅验证连通性，不启用缓存逻辑）
+  # Redis 连接配置（第 2 阶段用于热点最新值缓存，连不上时自动降级走 MySQL）
   data:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
       password: ${REDIS_PASS:}
-      timeout: 3000ms
+      timeout: 1500ms
 
 mybatis-plus:
   configuration:
@@ -44,9 +44,44 @@ mqtt:
   keep-alive-seconds: 30
   connection-timeout-seconds: 10
 
-# 设备在线判定阈值（秒）：超过 90 秒无上报即判为 offline
+# 平台运行参数
 platform:
+  # 设备在线判定阈值（秒）：超过 90 秒无上报即判为 offline
   device-offline-seconds: ${DEVICE_OFFLINE_SECONDS:90}
+  cache:
+    # 最新值 Redis 缓存 TTL（秒），默认 60 秒
+    latest-ttl-seconds: ${CACHE_LATEST_TTL_SECONDS:60}
+
+# 阈值告警引擎配置（全部外部化，支持通过环境变量临时调整阈值用于验收测试）
+alert:
+  temperature:
+    min: ${ALERT_TEMP_MIN:0}
+    max: ${ALERT_TEMP_MAX:35}
+    critical-delta: ${ALERT_TEMP_CRITICAL_DELTA:5}
+  humidity:
+    min: ${ALERT_HUM_MIN:20}
+    max: ${ALERT_HUM_MAX:85}
+    critical-delta: ${ALERT_HUM_CRITICAL_DELTA:5}
+  # 同一设备同一指标连续超限次数达到该值才落库告警（防瞬时抖动）
+  consecutive-count: ${ALERT_CONSECUTIVE_COUNT:3}
+  # 同一设备同一指标告警后的冷却分钟数（防重复刷屏）
+  cooldown-minutes: ${ALERT_COOLDOWN_MINUTES:10}
+
+# 统计异常检测配置（固定 3σ 主方法 + 纯 Java 二维孤立森林加分项）
+anomaly:
+  enabled: ${ANOMALY_ENABLED:true}
+  # 每台设备参与基线统计的历史遥测条数 N（默认 100）
+  window-size: ${ANOMALY_WINDOW_SIZE:100}
+  # 最小样本数：历史条数不足时不判定并记录说明日志
+  min-samples: ${ANOMALY_MIN_SAMPLES:20}
+  # 3σ 倍数阈值（默认 3.0）
+  sigma-multiplier: ${ANOMALY_SIGMA_MULTIPLIER:3.0}
+  isolation-forest:
+    enabled: ${ANOMALY_IFOREST_ENABLED:true}
+    num-trees: ${ANOMALY_IFOREST_TREES:64}
+    sub-sample-size: ${ANOMALY_IFOREST_SUBSAMPLE:128}
+    score-threshold: ${ANOMALY_IFOREST_THRESHOLD:0.65}
+    random-seed: ${ANOMALY_IFOREST_SEED:42}
 
 logging:
   level:

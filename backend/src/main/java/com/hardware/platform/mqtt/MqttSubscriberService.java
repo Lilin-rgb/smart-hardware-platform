@@ -57,9 +57,10 @@ public class MqttSubscriberService {
     }
 
     /**
-     * 定时保活/补连：当启动初期 Broker 未就绪或发生非预期断开时，每 10 秒尝试重连一次。
+     * 定时保活/补连：当启动初期 Broker 未就绪或 Broker 重启断开时，每 1 秒快速检测并重连，
+     * 尽量确保后端先于边缘设备补发完成重新订阅，降低 Broker 闪断期间的消息竞态窗口。
      */
-    @Scheduled(fixedDelay = 10000, initialDelay = 10000)
+    @Scheduled(fixedDelay = 1000, initialDelay = 2000)
     public void ensureConnected() {
         if (!properties.isEnabled()) {
             return;
@@ -86,6 +87,7 @@ public class MqttSubscriberService {
             MqttConnectOptions options = new MqttConnectOptions();
             options.setCleanSession(true);
             options.setAutomaticReconnect(true);
+            options.setMaxReconnectDelay(2000);
             options.setKeepAliveInterval(properties.getKeepAliveSeconds());
             options.setConnectionTimeout(properties.getConnectionTimeoutSeconds());
             if (properties.getUsername() != null && !properties.getUsername().isBlank()) {

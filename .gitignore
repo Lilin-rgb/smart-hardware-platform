@@ -19,6 +19,7 @@ dist/
 
 # Python 虚拟环境与缓存
 simulator/.venv/
+simulator/buffer_*.jsonl
 .venv/
 venv/
 __pycache__/
