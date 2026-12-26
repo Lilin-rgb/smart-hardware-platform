@@ -120,4 +120,30 @@ class IsolationForestDetectorTest {
         assertTrue(first.getScore() > inCluster.getScore(),
                 "跨簇孤立组合 (30℃, 40%) 评分应高于簇内正常点 (20℃, 40%)");
     }
+
+    @Test
+    void shouldNormalizeConstantSubsamplesWithoutInvalidSplits() {
+        List<Telemetry> records = new ArrayList<>();
+        for (int i = 0; i < 50; i++) {
+            Telemetry constant = new Telemetry();
+            constant.setTemperature(BigDecimal.valueOf(25));
+            constant.setHumidity(BigDecimal.valueOf(55));
+            records.add(constant);
+        }
+
+        IsolationForestResult result = detector.detect(
+                records, BigDecimal.valueOf(25), BigDecimal.valueOf(55), 20, 32, 16, 0.65, 42L);
+
+        assertEquals(16, result.getSampleSize());
+        assertEquals(IsolationForestDetector.averagePathLength(16), result.getAvgPathLength(), 1e-12);
+        assertEquals(0.5, result.getScore(), 1e-12);
+        assertFalse(result.isAnomalous());
+    }
+
+    @Test
+    void shouldNormalizePathLengthAtSmallLeafSizes() {
+        assertEquals(0.0, IsolationForestDetector.averagePathLength(0));
+        assertEquals(0.0, IsolationForestDetector.averagePathLength(1));
+        assertEquals(1.0, IsolationForestDetector.averagePathLength(2));
+    }
 }

@@ -1,21 +1,23 @@
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { fileURLToPath, URL } from 'node:url'
 
-// Vite 配置：将 /api 请求代理到本地 Spring Boot 后端（8080），开发阶段零跨域困扰
-export default defineConfig({
-  plugins: [vue()],
-  resolve: {
-    alias: {
-      '@': fileURLToPath(new URL('./src', import.meta.url))
-    }
-  },
-  server: {
-    port: 5173,
-    proxy: {
-      '/api': {
-        target: process.env.VITE_API_TARGET || 'http://localhost:8080',
-        changeOrigin: true
+export default defineConfig(({ mode }) => {
+  // 只读取代理所需的环境变量，数据库等配置不进入浏览器。
+  const env = loadEnv(mode, fileURLToPath(new URL('..', import.meta.url)), ['VITE_API_TARGET', 'SERVER_PORT'])
+  const target = env.VITE_API_TARGET || { host: '127.0.0.1', port: Number(env.SERVER_PORT || 8080), protocol: 'http:' }
+  return {
+    plugins: [vue()],
+    resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
+    server: { host: '127.0.0.1', proxy: { '/api': { target, changeOrigin: true } } },
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes('/zrender/')) return 'renderer'
+            if (id.includes('/echarts/')) return 'charts'
+          }
+        }
       }
     }
   }

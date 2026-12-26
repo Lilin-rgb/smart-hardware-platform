@@ -78,6 +78,11 @@ public class AnomalyRecord {
         this.metric = metric;
     }
 
+    // 根据检出方法推导，历史记录也能使用相同的复核规则。
+    public String getGrade() {
+        return METHOD_BOTH.equals(method) ? "优先复核" : "观察";
+    }
+
     public String getMethod() {
         return method;
     }

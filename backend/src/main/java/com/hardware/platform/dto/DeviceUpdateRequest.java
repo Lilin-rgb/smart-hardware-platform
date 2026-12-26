@@ -1,9 +1,9 @@
 package com.hardware.platform.dto;
 
-/**
- * 编辑设备请求体（对应 PUT /api/devices/{deviceId}）。
- */
-public class DeviceUpdateRequest {
+import com.hardware.platform.common.RequestBean;
+import org.springframework.validation.Errors;
+
+public class DeviceUpdateRequest implements RequestBean {
 
     private String name;
     private String location;
@@ -30,5 +30,10 @@ public class DeviceUpdateRequest {
 
     public void setLocation(String location) {
         this.location = location;
+    }
+
+    @Override
+    public void validate(Errors errors) {
+        InputLimits.validateLabel(errors, name, location);
     }
 }

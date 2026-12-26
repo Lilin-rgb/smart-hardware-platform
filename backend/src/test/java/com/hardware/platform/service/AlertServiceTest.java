@@ -3,14 +3,16 @@ package com.hardware.platform.service;
 import com.hardware.platform.common.BizException;
 import com.hardware.platform.common.DateTimeParser;
 import com.hardware.platform.config.AlertProperties;
+import com.hardware.platform.dto.AlertStatsVO;
+import com.hardware.platform.dto.ThresholdRequest;
 import com.hardware.platform.entity.Alert;
 import com.hardware.platform.entity.Telemetry;
 import com.hardware.platform.mapper.AlertMapper;
+import com.hardware.platform.mapper.ThresholdMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
@@ -18,6 +20,7 @@ import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.List;
 
@@ -41,6 +44,9 @@ class AlertServiceTest {
     @Mock
     private AlertMapper alertMapper;
 
+    @Mock
+    private ThresholdMapper thresholds;
+
     private MutableClock clock;
     private AlertProperties properties;
     private AlertService alertService;
@@ -49,7 +55,85 @@ class AlertServiceTest {
     void setUp() {
         clock = new MutableClock(Instant.parse("2026-11-30T13:00:00Z"), DateTimeParser.DEFAULT_ZONE);
         properties = new AlertProperties();
-        alertService = new AlertService(alertMapper, properties, clock);
+        alertService = new AlertService(alertMapper, properties, clock, thresholds);
+    }
+
+    @Test
+    void shouldNormalizeFiltersAndLimitAlertHistory() {
+        alertService.listAlerts(" DEV-001 ", " acked ", 500);
+        alertService.listAlerts(" ", null, null);
+        verify(alertMapper).selectLatestAlerts("DEV-001", Alert.STATUS_ACKED, 200);
+        verify(alertMapper).selectLatestAlerts(null, null, 20);
+        assertThrows(BizException.class, () -> alertService.listAlerts(null, "INVALID", null));
+    }
+
+    @Test
+    void shouldSeparateTodaysCountFromAllUnresolvedAlerts() {
+        LocalDateTime midnight = LocalDateTime.of(2026, 11, 30, 0, 0);
+        when(alertMapper.countByTimeRange("DEV-001", midnight, midnight.plusDays(1))).thenReturn(2L);
+        when(alertMapper.countByStatus("DEV-001", Alert.STATUS_TRIGGERED)).thenReturn(4L);
+        when(alertMapper.countByStatus("DEV-001", Alert.STATUS_ACKED)).thenReturn(1L);
+        when(alertMapper.countUnresolved("DEV-001")).thenReturn(5L);
+
+        AlertStatsVO stats = alertService.getAlertStats(" DEV-001 ");
+        assertEquals("2026-11-30", stats.getDate());
+        assertEquals(2, stats.getTodayCount());
+        assertEquals(4, stats.getTriggeredCount());
+        assertEquals(1, stats.getAckedCount());
+        assertEquals(5, stats.getUnresolvedCount());
+    }
+
+    @Test
+    void shouldApplyDeviceOverridesIndependently() {
+        ThresholdRequest narrow = new ThresholdRequest(
+                BigDecimal.TEN, BigDecimal.valueOf(25), BigDecimal.valueOf(50), BigDecimal.valueOf(70));
+        when(thresholds.find("DEV-001")).thenReturn(narrow);
+        when(thresholds.find("DEV-002")).thenReturn(null);
+
+        Telemetry point = sample("DEV-001", "26.00", "48.00");
+        for (int i = 0; i < 3; i++) {
+            assertTrue(alertService.evaluate(sample("DEV-002", "26.00", "48.00")).isEmpty());
+        }
+        assertTrue(alertService.evaluate(point).isEmpty());
+        assertTrue(alertService.evaluate(point).isEmpty());
+        List<Alert> triggered = alertService.evaluate(point);
+        assertEquals(2, triggered.size());
+        assertEquals(new BigDecimal("25.00"), triggered.get(0).getThreshold());
+        assertEquals(new BigDecimal("50.00"), triggered.get(1).getThreshold());
+    }
+
+    @Test
+    void shouldClearCooldownAndPartialCountsOnlyForReconfiguredDevice() {
+        Telemetry point = sample("DEV-001", "37.00", "90.00");
+        Telemetry other = sample("DEV-002", "37.00", "90.00");
+        for (int i = 0; i < 2; i++) {
+            alertService.evaluate(point);
+            alertService.evaluate(other);
+        }
+        assertEquals(2, alertService.evaluate(point).size());
+        alertService.evaluate(point);
+        alertService.evaluate(point);
+
+        // 修改阈值后应重新累计三次，其他设备保留之前的两次超限。
+        alertService.clearState("dev-001");
+        assertEquals(2, alertService.evaluate(other).size());
+        assertTrue(alertService.evaluate(point).isEmpty());
+        assertTrue(alertService.evaluate(point).isEmpty());
+        assertEquals(2, alertService.evaluate(point).size());
+    }
+
+    @Test
+    void shouldStartNewStreakWhenBreachDirectionChanges() {
+        Telemetry high = sample("DEV-001", "36.00", "55.00");
+        Telemetry low = sample("DEV-001", "-2.00", "55.00");
+        assertTrue(alertService.evaluate(high).isEmpty());
+        assertTrue(alertService.evaluate(high).isEmpty());
+        assertTrue(alertService.evaluate(low).isEmpty());
+        assertTrue(alertService.evaluate(low).isEmpty());
+        Alert triggered = alertService.evaluate(low).get(0);
+        assertEquals(Alert.METRIC_TEMPERATURE, triggered.getMetric());
+        assertEquals(new BigDecimal("0.00"), triggered.getThreshold());
+        verify(alertMapper).insert(triggered);
     }
 
     private Telemetry sample(String deviceId, String temp, String hum) {
@@ -120,15 +204,14 @@ class AlertServiceTest {
         // 42℃ 超出上限 35℃ 达 7℃（> 5℃），应判定为 critical
         assertEquals(Alert.LEVEL_CRITICAL, first.get(0).getLevel());
 
-        // T + 5 分钟（仍在 10 分钟冷却期内），即便连续 3 次超限也不应重复写库
-        clock.advance(Duration.ofMinutes(5));
+        // 精确到边界前一秒，避免少算一分钟。
+        clock.advance(Duration.ofMinutes(10).minusSeconds(1));
         alertService.evaluate(sample("DEV-001", "42.00", "55.00"));
         alertService.evaluate(sample("DEV-001", "42.00", "55.00"));
         assertTrue(alertService.evaluate(sample("DEV-001", "42.00", "55.00")).isEmpty());
         verify(alertMapper, times(1)).insert(any(Alert.class));
 
-        // T + 11 分钟（冷却期已过），再次连续 3 次超限应产生第 2 条告警
-        clock.advance(Duration.ofMinutes(6));
+        clock.advance(Duration.ofSeconds(1));
         alertService.evaluate(sample("DEV-001", "41.00", "55.00"));
         alertService.evaluate(sample("DEV-001", "41.00", "55.00"));
         List<Alert> second = alertService.evaluate(sample("DEV-001", "41.00", "55.00"));
@@ -150,13 +233,14 @@ class AlertServiceTest {
 
         Alert acked = alertService.acknowledgeAlert(10L);
         assertEquals(Alert.STATUS_ACKED, acked.getStatus());
+        assertEquals(acked, alertService.acknowledgeAlert(10L));
 
         Alert resolved = alertService.resolveAlert(10L);
         assertEquals(Alert.STATUS_RESOLVED, resolved.getStatus());
         assertNotNull(resolved.getResolvedAt());
+        assertEquals(resolved, alertService.resolveAlert(10L));
 
-        ArgumentCaptor<Alert> captor = ArgumentCaptor.forClass(Alert.class);
-        verify(alertMapper, times(2)).updateById(captor.capture());
+        verify(alertMapper, times(2)).updateById(existing);
 
         // 已解决告警不允许再确认
         BizException ex = assertThrows(BizException.class, () -> alertService.acknowledgeAlert(10L));

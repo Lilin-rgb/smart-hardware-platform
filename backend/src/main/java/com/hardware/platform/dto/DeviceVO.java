@@ -2,9 +2,6 @@ package com.hardware.platform.dto;
 
 import java.time.LocalDateTime;
 
-/**
- * 设备列表视图对象：返回给前端的在线状态是基于 lastSeen 与当前时间差（<= 90 秒）实时计算的。
- */
 public class DeviceVO {
 
     private String deviceId;

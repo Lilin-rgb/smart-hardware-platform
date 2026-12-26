@@ -7,8 +7,8 @@ cd "${SCRIPT_DIR}"
 
 if [[ ! -d "node_modules" ]]; then
   echo "[INFO] 首次启动，正在安装前端依赖..."
-  npm install
+  npm ci
 fi
 
-echo "[INFO] 正在启动 Vue 3 监控看板：http://localhost:5173"
+echo "[INFO] 正在启动 Vue 3 监控看板：开发端口 5173"
 exec npm run dev

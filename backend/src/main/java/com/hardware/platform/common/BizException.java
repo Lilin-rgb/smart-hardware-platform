@@ -1,18 +1,27 @@
 package com.hardware.platform.common;
 
-/**
- * 业务异常：用于将可预期的校验错误或参数问题转换为统一 JSON 错误码返回。
- */
+import org.springframework.http.HttpStatus;
+
 public class BizException extends RuntimeException {
 
     private final int code;
+    private final HttpStatus status;
 
     public BizException(int code, String message) {
+        this(HttpStatus.BAD_REQUEST, code, message);
+    }
+
+    public BizException(HttpStatus status, int code, String message) {
         super(message);
+        this.status = status;
         this.code = code;
     }
 
     public int getCode() {
         return code;
+    }
+
+    public HttpStatus getStatus() {
+        return status;
     }
 }

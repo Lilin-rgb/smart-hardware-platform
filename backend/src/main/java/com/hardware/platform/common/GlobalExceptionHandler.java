@@ -2,48 +2,51 @@ package com.hardware.platform.common;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
-import org.springframework.web.bind.MissingServletRequestParameterException;
+import org.springframework.web.ErrorResponse;
+import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
-/**
- * 全局异常处理器：拦截 Controller 层抛出的所有异常，保证接口始终返回统一 JSON 结构，
- * 避免向调用方泄露堆栈信息或 Spring 默认白页。
- */
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
+    private static final int INVALID_JSON = 40001;
+    private static final int INVALID_PARAMETER = 40002;
+    private static final int INTERNAL_ERROR = 50000;
 
     @ExceptionHandler(BizException.class)
     public ResponseEntity<ApiResponse<Void>> handleBizException(BizException ex) {
-        log.warn("业务异常: code={}, msg={}", ex.getCode(), ex.getMessage());
-        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                .body(ApiResponse.error(ex.getCode(), ex.getMessage()));
+        return ResponseEntity.status(ex.getStatus()).body(ApiResponse.error(ex.getCode(), ex.getMessage()));
+    }
+
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    public ResponseEntity<ApiResponse<Void>> handleValidation(MethodArgumentNotValidException ex) {
+        // 只返回校验提示，避免泄露被拒绝的原始值。
+        var error = ex.getBindingResult().getAllErrors().get(0);
+        return ResponseEntity.badRequest().body(ApiResponse.error(INVALID_PARAMETER, error.getDefaultMessage()));
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
-    public ResponseEntity<ApiResponse<Void>> handleNotReadable(HttpMessageNotReadableException ex) {
-        log.warn("请求体 JSON 解析失败: {}", ex.getMessage());
-        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                .body(ApiResponse.error(40001, "请求体 JSON 格式不正确"));
+    public ResponseEntity<ApiResponse<Void>> handleNotReadable() {
+        return ResponseEntity.badRequest().body(ApiResponse.error(INVALID_JSON, "请求体格式不正确"));
     }
 
-    @ExceptionHandler({MissingServletRequestParameterException.class, MethodArgumentTypeMismatchException.class, IllegalArgumentException.class})
-    public ResponseEntity<ApiResponse<Void>> handleBadParam(Exception ex) {
-        log.warn("请求参数错误: {}", ex.getMessage());
-        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                .body(ApiResponse.error(40002, "请求参数不合法: " + ex.getMessage()));
+    @ExceptionHandler({MethodArgumentTypeMismatchException.class, IllegalArgumentException.class})
+    public ResponseEntity<ApiResponse<Void>> handleBadParam() {
+        return ResponseEntity.badRequest().body(ApiResponse.error(INVALID_PARAMETER, "请求参数或时间范围不正确"));
     }
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ApiResponse<Void>> handleOther(Exception ex) {
+        if (ex instanceof ErrorResponse error && error.getStatusCode().is4xxClientError()) {
+            return ResponseEntity.status(error.getStatusCode())
+                    .body(ApiResponse.error(INVALID_PARAMETER, "请检查接口地址、请求方式和参数"));
+        }
         log.error("系统未预期异常", ex);
-        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(ApiResponse.error(50000, "服务器内部错误"));
+        return ResponseEntity.internalServerError().body(ApiResponse.error(INTERNAL_ERROR, "服务器内部错误"));
     }
 }

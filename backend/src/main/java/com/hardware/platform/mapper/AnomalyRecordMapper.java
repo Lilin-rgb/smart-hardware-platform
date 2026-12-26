@@ -8,14 +8,8 @@ import org.apache.ibatis.annotations.Select;
 import java.time.LocalDateTime;
 import java.util.List;
 
-/**
- * 统计异常检测记录表 Mapper。
- */
 public interface AnomalyRecordMapper extends BaseMapper<AnomalyRecord> {
 
-    /**
-     * 分页查询异常检测记录（最新采集时间在前），支持按设备、方法与时间范围筛选。
-     */
     @Select("""
             <script>
             SELECT id, telemetry_id, device_id, metric, method, temperature, humidity,
@@ -46,9 +40,6 @@ public interface AnomalyRecordMapper extends BaseMapper<AnomalyRecord> {
                                               @Param("limit") int limit,
                                               @Param("offset") int offset);
 
-    /**
-     * 统计符合筛选条件的异常记录总数。
-     */
     @Select("""
             <script>
             SELECT COUNT(*)
@@ -74,9 +65,6 @@ public interface AnomalyRecordMapper extends BaseMapper<AnomalyRecord> {
                           @Param("start") LocalDateTime start,
                           @Param("end") LocalDateTime end);
 
-    /**
-     * 统计指定时间范围内（如当日）的异常记录数（可选按设备筛选）。
-     */
     @Select("""
             <script>
             SELECT COUNT(*)
@@ -92,9 +80,6 @@ public interface AnomalyRecordMapper extends BaseMapper<AnomalyRecord> {
                           @Param("start") LocalDateTime start,
                           @Param("end") LocalDateTime end);
 
-    /**
-     * 按检出方法统计异常记录数（可选按设备筛选）。
-     */
     @Select("""
             <script>
             SELECT COUNT(*)
@@ -108,9 +93,6 @@ public interface AnomalyRecordMapper extends BaseMapper<AnomalyRecord> {
     long countByMethod(@Param("deviceId") String deviceId,
                        @Param("method") String method);
 
-    /**
-     * 查询最近一次异常记录对应的采集时间（可选按设备筛选）。
-     */
     @Select("""
             <script>
             SELECT MAX(recorded_at)

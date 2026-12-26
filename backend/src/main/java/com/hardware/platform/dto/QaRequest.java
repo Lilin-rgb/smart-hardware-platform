@@ -1,15 +1,11 @@
 package com.hardware.platform.dto;
 
-/**
- * 受限模板问答请求体（对应 POST /api/qa）。
- */
-public class QaRequest {
+import com.hardware.platform.common.RequestBean;
+import org.springframework.validation.Errors;
+
+public class QaRequest implements RequestBean {
 
     private String question;
-
-    /**
-     * 可选：前端当前选中的设备编号，当问题未显式指明设备时作为默认上下文。
-     */
     private String deviceId;
 
     public QaRequest() {
@@ -38,5 +34,15 @@ public class QaRequest {
 
     public void setDeviceId(String deviceId) {
         this.deviceId = deviceId;
+    }
+
+    @Override
+    public void validate(Errors errors) {
+        if (question == null || question.isBlank() || question.length() > InputLimits.QUESTION_LENGTH) {
+            errors.reject("invalid", "问题不能为空且最多 256 个字符");
+        }
+        if (deviceId != null && !deviceId.isBlank()) {
+            InputLimits.validateDeviceId(errors, deviceId);
+        }
     }
 }

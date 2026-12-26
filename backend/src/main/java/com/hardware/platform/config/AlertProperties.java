@@ -5,10 +5,6 @@ import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
 
-/**
- * 告警阈值与防抖/冷却规则配置（绑定 application.yml 中的 alert.*）。
- * 所有阈值外部化配置，不在业务代码中写死，方便不同场景或压测/验收时通过环境变量覆盖。
- */
 @Component
 @ConfigurationProperties(prefix = "alert")
 public class AlertProperties {
@@ -25,14 +21,8 @@ public class AlertProperties {
             new BigDecimal("5")
     );
 
-    /**
-     * 同一设备同一指标连续超限达到此次数才触发告警（默认 3 次），用于过滤传感器瞬时抖动。
-     */
     private int consecutiveCount = 3;
 
-    /**
-     * 同一设备同一指标触发告警后的冷却时间（分钟，默认 10 分钟），避免告警风暴刷屏。
-     */
     private long cooldownMinutes = 10;
 
     public MetricThreshold getTemperature() {
@@ -67,15 +57,9 @@ public class AlertProperties {
         this.cooldownMinutes = cooldownMinutes;
     }
 
-    /**
-     * 单个监控指标的上下限与严重级别判定幅度。
-     */
     public static class MetricThreshold {
         private BigDecimal min;
         private BigDecimal max;
-        /**
-         * 超出阈值的幅度 <= criticalDelta 为 warning，> criticalDelta 为 critical。
-         */
         private BigDecimal criticalDelta;
 
         public MetricThreshold() {

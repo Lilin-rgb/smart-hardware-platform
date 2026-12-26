@@ -1,15 +1,8 @@
 -- =============================================================================
 -- 智能硬件数据平台 — 数据库初始化脚本（MySQL 8.0+）
--- 包含表：device（设备信息）、telemetry（遥测数据）、alert（阈值告警）、anomaly_record（统计异常检测）
--- =============================================================================
+-- 在当前连接指定的数据库执行，兼容已有表和数据。
 
 SET NAMES utf8mb4;
-
-CREATE DATABASE IF NOT EXISTS `smart_hardware`
-  DEFAULT CHARACTER SET utf8mb4
-  DEFAULT COLLATE utf8mb4_unicode_ci;
-
-USE `smart_hardware`;
 
 -- 1. 设备表：记录接入平台的硬件设备元数据与最近心跳时间
 CREATE TABLE IF NOT EXISTS `device` (
@@ -80,6 +73,22 @@ CREATE TABLE IF NOT EXISTS `anomaly_record` (
   KEY `idx_anomaly_recorded_at` (`recorded_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='统计异常检测记录表';
 
--- 预置一台默认模拟设备，便于看板首次打开即有可选设备
-INSERT IGNORE INTO `device` (`device_id`, `name`, `location`, `status`)
-VALUES ('DEV-001', '实验室 DHT11 节点 01', '工位桌面（模拟）', 'offline');
+-- 删除设备时同步清除配置，避免同名设备复用旧阈值。
+CREATE TABLE IF NOT EXISTS device_threshold (
+  device_id VARCHAR(64) NOT NULL PRIMARY KEY,
+  temp_min DECIMAL(5,2) NOT NULL,
+  temp_max DECIMAL(5,2) NOT NULL,
+  hum_min DECIMAL(5,2) NOT NULL,
+  hum_max DECIMAL(5,2) NOT NULL,
+  CONSTRAINT fk_threshold_device FOREIGN KEY (device_id) REFERENCES device(device_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='设备告警阈值';
+
+-- 不保存请求正文，避免把登录凭据或问答内容写入日志。
+CREATE TABLE IF NOT EXISTS operation_log (
+  id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  actor VARCHAR(64) NOT NULL,
+  action_name VARCHAR(12) NOT NULL,
+  resource_path VARCHAR(512) NOT NULL,
+  result_code INT NOT NULL,
+  performed_at DATETIME(3) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='平台操作日志';

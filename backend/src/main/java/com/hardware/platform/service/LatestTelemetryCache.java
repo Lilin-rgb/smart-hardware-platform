@@ -1,138 +1,155 @@
 package com.hardware.platform.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.hardware.platform.dto.CachedLatestTelemetry;
+import com.hardware.platform.dto.CachedLatestVO;
 import com.hardware.platform.entity.Telemetry;
+import com.hardware.platform.mapper.TelemetryMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
-import java.math.BigDecimal;
+import java.io.IOException;
 import java.time.Duration;
+import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
+import java.util.stream.IntStream;
 
-/**
- * 设备最新温湿度 Redis 缓存服务：
- * - Key 设计：device:{deviceId}:latest，TTL 默认 60 秒，仅缓存最新一条热点数据（含前一条数值供趋势箭头使用）；
- * - 写策略（Write-Through）：数据入库 MySQL 成功后同步写入缓存；
- * - 读策略（Cache-Aside）：/api/devices/latest 先查缓存，未命中再查 MySQL 并自动回填；
- * - 降级策略：Redis 不可用时只记录 WARN 日志并直接回落 MySQL，绝不向上抛异常、不阻断上报和查询。
- */
 @Service
 public class LatestTelemetryCache {
 
     private static final Logger log = LoggerFactory.getLogger(LatestTelemetryCache.class);
-    private static final String KEY_PREFIX = "device:";
-    private static final String KEY_SUFFIX = ":latest";
+    private static final int TREND_SAMPLES = 2;
+    private static final int LOCK_STRIPES = 64;
+    private static final long RETRY_DELAY_NANOS = Duration.ofSeconds(5).toNanos();
 
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
-    private final long ttlSeconds;
+    private final Duration ttl;
+    private final TelemetryMapper telemetryMapper;
+    private volatile long retryAt = System.nanoTime();
+    // 同一设备的回填与上报互斥，锁数不随设备数量无限增长。
+    private final Object[] locks = IntStream.range(0, LOCK_STRIPES).mapToObj(i -> new Object()).toArray();
 
-    @Autowired
-    public LatestTelemetryCache(StringRedisTemplate redisTemplate,
-                                ObjectMapper objectMapper,
-                                @Value("${platform.cache.latest-ttl-seconds:60}") long ttlSeconds) {
+    public LatestTelemetryCache(StringRedisTemplate redisTemplate, ObjectMapper objectMapper,
+                                @Value("${platform.cache.latest-ttl-seconds}") long ttlSeconds,
+                                TelemetryMapper telemetryMapper) {
         this.redisTemplate = redisTemplate;
         this.objectMapper = objectMapper;
-        this.ttlSeconds = ttlSeconds;
+        this.ttl = Duration.ofSeconds(ttlSeconds);
+        this.telemetryMapper = telemetryMapper;
     }
 
     public static String buildKey(String deviceId) {
-        return KEY_PREFIX + deviceId + KEY_SUFFIX;
+        return "device:" + deviceId.toUpperCase(Locale.ROOT) + ":latest";
     }
 
-    /**
-     * 读取指定设备的最新遥测缓存；未命中或 Redis 异常时返回 Optional.empty() 触发 MySQL 回落。
-     */
-    public Optional<CachedLatestTelemetry> get(String deviceId) {
-        String key = buildKey(deviceId);
+    public Optional<CachedLatestVO> get(String deviceId) {
+        if (backingOff()) {
+            return Optional.empty();
+        }
         try {
-            String json = redisTemplate.opsForValue().get(key);
-            if (json == null || json.isBlank()) {
-                return Optional.empty();
-            }
-            return Optional.of(objectMapper.readValue(json, CachedLatestTelemetry.class));
-        } catch (Exception ex) {
-            log.warn("[Redis 缓存降级] 读取最新值失败，自动回落查询 MySQL: key={}, err={}", key, ex.getMessage());
+            return read(deviceId);
+        } catch (DataAccessException ex) {
+            pauseRetries(ex);
+            return Optional.empty();
+        } catch (IOException ex) {
+            log.warn("[缓存降级] 最新值格式无效，改查数据库，deviceId={}", deviceId);
             return Optional.empty();
         }
     }
 
-    /**
-     * 回填或覆盖写入设备最新遥测缓存（TTL 60 秒）。
-     */
-    public void put(String deviceId, CachedLatestTelemetry cached) {
-        String key = buildKey(deviceId);
-        try {
-            String json = objectMapper.writeValueAsString(cached);
-            redisTemplate.opsForValue().set(key, json, Duration.ofSeconds(ttlSeconds));
-        } catch (Exception ex) {
-            log.warn("[Redis 缓存降级] 写入最新值失败，已忽略并保持 MySQL 主链路正常: key={}, err={}", key, ex.getMessage());
+    private Optional<CachedLatestVO> read(String deviceId) throws IOException {
+        String json = redisTemplate.opsForValue().get(buildKey(deviceId));
+        if (json == null || json.isBlank()) {
+            return Optional.empty();
+        }
+        CachedLatestVO cached = objectMapper.readValue(json, CachedLatestVO.class);
+        return Optional.ofNullable(cached).filter(value -> value.getRecordedAt() != null
+                && value.getTemperature() != null && value.getHumidity() != null);
+    }
+
+    public Optional<CachedLatestVO> getOrLoad(String deviceId) {
+        synchronized (lockFor(deviceId)) {
+            return get(deviceId).or(() -> reload(deviceId));
         }
     }
 
-    /**
-     * 写穿（Write-Through）：新数据落库后同步更新 Redis 缓存。
-     * 若收到的是断网补发的旧时间戳数据（recordedAt 早于缓存中已有记录），则跳过覆盖，避免新值被旧值回退。
-     */
+    private Optional<CachedLatestVO> reload(String deviceId) {
+        List<Telemetry> samples = telemetryMapper.selectRecentByDevice(deviceId, TREND_SAMPLES);
+        if (samples.isEmpty()) {
+            return Optional.empty();
+        }
+        Telemetry current = samples.get(0);
+        Telemetry prev = samples.size() >= TREND_SAMPLES ? samples.get(1) : null;
+        CachedLatestVO cached = new CachedLatestVO(deviceId, current.getTemperature(), current.getHumidity(),
+                current.getRecordedAt(), prev == null ? null : prev.getTemperature(), prev == null ? null : prev.getHumidity());
+        put(deviceId, cached);
+        return Optional.of(cached);
+    }
+
+    private void put(String deviceId, CachedLatestVO cached) {
+        if (backingOff()) {
+            return;
+        }
+        try {
+            redisTemplate.opsForValue().set(buildKey(deviceId), objectMapper.writeValueAsString(cached), ttl);
+        } catch (DataAccessException ex) {
+            pauseRetries(ex);
+        } catch (IOException ex) {
+            log.warn("[缓存降级] 回填失败，deviceId={}, error={}", deviceId, ex.getMessage());
+        }
+    }
+
     public void writeThrough(Telemetry entity) {
-        if (entity == null || entity.getDeviceId() == null) {
+        if (entity == null || entity.getDeviceId() == null || backingOff()) {
             return;
         }
         String deviceId = entity.getDeviceId();
-        String key = buildKey(deviceId);
-        try {
-            BigDecimal prevTemp = null;
-            BigDecimal prevHum = null;
-
-            String existingJson = redisTemplate.opsForValue().get(key);
-            if (existingJson != null && !existingJson.isBlank()) {
-                CachedLatestTelemetry existing = objectMapper.readValue(existingJson, CachedLatestTelemetry.class);
-                if (existing.getRecordedAt() != null && entity.getRecordedAt() != null) {
-                    if (entity.getRecordedAt().isBefore(existing.getRecordedAt())) {
-                        // 断线补发的历史旧点不覆盖最新值缓存
-                        log.debug("[Redis 缓存] 跳过旧时间戳覆盖最新缓存: deviceId={}, incoming={}, cached={}",
-                                deviceId, entity.getRecordedAt(), existing.getRecordedAt());
-                        return;
-                    }
-                    if (entity.getRecordedAt().isAfter(existing.getRecordedAt())) {
-                        prevTemp = existing.getTemperature();
-                        prevHum = existing.getHumidity();
-                    } else {
-                        prevTemp = existing.getPrevTemperature();
-                        prevHum = existing.getPrevHumidity();
-                    }
+        synchronized (lockFor(deviceId)) {
+            try {
+                Optional<CachedLatestVO> existing = read(deviceId);
+                if (existing.isEmpty()) {
+                    // 过期后的首条消息可能是断网补发，必须以数据库的采集时间排序为准。
+                    reload(deviceId);
+                } else if (entity.getRecordedAt().isAfter(existing.get().getRecordedAt())) {
+                    CachedLatestVO previous = existing.get();
+                    put(deviceId, new CachedLatestVO(deviceId, entity.getTemperature(), entity.getHumidity(),
+                            entity.getRecordedAt(), previous.getTemperature(), previous.getHumidity()));
                 }
+            } catch (DataAccessException ex) {
+                pauseRetries(ex);
+            } catch (IOException ex) {
+                log.warn("[缓存降级] 写入失败，deviceId={}, error={}", deviceId, ex.getMessage());
             }
-
-            CachedLatestTelemetry updated = new CachedLatestTelemetry(
-                    deviceId,
-                    entity.getTemperature(),
-                    entity.getHumidity(),
-                    entity.getRecordedAt(),
-                    prevTemp,
-                    prevHum
-            );
-            String json = objectMapper.writeValueAsString(updated);
-            redisTemplate.opsForValue().set(key, json, Duration.ofSeconds(ttlSeconds));
-        } catch (Exception ex) {
-            log.warn("[Redis 缓存降级] 写穿更新失败，已忽略并保持 MySQL 主链路正常: key={}, err={}", key, ex.getMessage());
         }
     }
 
-    /**
-     * 删除设备时顺手清理缓存，避免残留脏 Key。
-     */
     public void evict(String deviceId) {
-        String key = buildKey(deviceId);
-        try {
-            redisTemplate.delete(key);
-        } catch (Exception ex) {
-            log.warn("[Redis 缓存降级] 删除缓存 Key 失败（已忽略）: key={}, err={}", key, ex.getMessage());
+        if (backingOff()) {
+            return;
         }
+        try {
+            redisTemplate.delete(buildKey(deviceId));
+        } catch (DataAccessException ex) {
+            pauseRetries(ex);
+        }
+    }
+
+    private boolean backingOff() {
+        return System.nanoTime() - retryAt < 0;
+    }
+
+    // 多设备轮询共用退避窗口，避免断网时每台设备依次等待连接超时。
+    private void pauseRetries(DataAccessException ex) {
+        retryAt = System.nanoTime() + RETRY_DELAY_NANOS;
+        log.warn("[缓存降级] 暂停缓存访问，改查数据库，error={}", ex.getClass().getSimpleName());
+    }
+
+    private Object lockFor(String deviceId) {
+        return locks[Math.floorMod(buildKey(deviceId).hashCode(), locks.length)];
     }
 }

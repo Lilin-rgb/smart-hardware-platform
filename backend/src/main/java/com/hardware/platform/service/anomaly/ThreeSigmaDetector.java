@@ -9,7 +9,7 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * 固定 3σ 异常检测器（Phase 3 主方法）。
+ * 固定 3σ 异常检测器。
  * <p>
  * 对单台设备使用最近 N 条历史遥测分别计算温度、湿度的均值（μ）与样本标准差（σ，n-1 无偏估计）：
  * - 当历史样本数不足 minSamples 时不判定异常，并返回明确说明；
@@ -19,6 +19,7 @@ import java.util.Locale;
 @Component
 public class ThreeSigmaDetector {
 
+    private static final double MIN_MULTIPLIER = 0.1;
     private static final double EPSILON = 1e-9;
     private static final double ZERO_STD_DIFF_THRESHOLD = 1e-6;
     private static final double MAX_RECORDED_Z_SCORE = 99.999;
@@ -69,16 +70,7 @@ public class ThreeSigmaDetector {
                 sigmaMultiplier, "湿度", "%");
 
         boolean anomalous = tempCheck.anomalous || humCheck.anomalous;
-        double maxZ = 0.0;
-        if (tempCheck.anomalous && humCheck.anomalous) {
-            maxZ = Math.max(tempCheck.zScore, humCheck.zScore);
-        } else if (tempCheck.anomalous) {
-            maxZ = tempCheck.zScore;
-        } else if (humCheck.anomalous) {
-            maxZ = humCheck.zScore;
-        } else {
-            maxZ = Math.max(tempCheck.zScore, humCheck.zScore);
-        }
+        double maxZ = Math.max(tempCheck.zScore, humCheck.zScore);
 
         String summary;
         if (anomalous) {
@@ -134,9 +126,9 @@ public class ThreeSigmaDetector {
             double diff = values[i] - mean;
             sqSum += diff * diff;
         }
-        // 使用样本标准差（n - 1），与 Phase 3 预研脚本 statistics.stdev 保持一致
+        // 使用样本标准差（n - 1）
         double std = Math.sqrt(sqSum / (count - 1));
-        double k = Math.max(0.1, sigmaMultiplier);
+        double k = Math.max(MIN_MULTIPLIER, sigmaMultiplier);
         double lower = mean - k * std;
         double upper = mean + k * std;
 

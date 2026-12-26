@@ -2,9 +2,6 @@ package com.hardware.platform.dto;
 
 import java.math.BigDecimal;
 
-/**
- * 当日温湿度统计视图对象（对应 GET /api/stats?deviceId=）。
- */
 public class DailyStatsVO {
 
     private String deviceId;

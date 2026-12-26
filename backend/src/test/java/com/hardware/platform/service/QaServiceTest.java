@@ -6,9 +6,9 @@ import com.hardware.platform.dto.AlertStatsVO;
 import com.hardware.platform.dto.AnomalyStatsVO;
 import com.hardware.platform.dto.DailyStatsVO;
 import com.hardware.platform.dto.DeviceVO;
-import com.hardware.platform.dto.PageResult;
+import com.hardware.platform.dto.PageVO;
 import com.hardware.platform.dto.QaRequest;
-import com.hardware.platform.dto.QaResponse;
+import com.hardware.platform.dto.QaVO;
 import com.hardware.platform.entity.Alert;
 import com.hardware.platform.entity.AnomalyRecord;
 import com.hardware.platform.entity.Telemetry;
@@ -32,6 +32,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -88,14 +89,14 @@ class QaServiceTest {
         latest.setRecordedAt(ts);
         when(telemetryMapper.selectRecentByDevice("DEV-001", 1)).thenReturn(List.of(latest));
 
-        QaResponse tempRes = qaService.answer(new QaRequest("DEV-001现在温度多少"));
+        QaVO tempRes = qaService.answer(new QaRequest("DEV-001现在温度多少"));
         assertTrue(tempRes.isMatched());
         assertTrue(tempRes.isHasData());
         assertEquals(QaService.INTENT_CURRENT_READING, tempRes.getIntent());
         assertTrue(tempRes.getAnswer().contains("25.60℃"));
         assertTrue(tempRes.getAnswer().contains("DEV-001"));
 
-        QaResponse humRes = qaService.answer(new QaRequest("DEV-001现在湿度多少"));
+        QaVO humRes = qaService.answer(new QaRequest("DEV-001现在湿度多少"));
         assertTrue(humRes.isMatched());
         assertTrue(humRes.isHasData());
         assertTrue(humRes.getAnswer().contains("54.30%"));
@@ -114,7 +115,7 @@ class QaServiceTest {
         stats.setAvgTemperature(new BigDecimal("25.18"));
         when(telemetryMapper.selectStatsByRange(eq("DEV-001"), any(), any())).thenReturn(stats);
 
-        QaResponse res = qaService.answer(new QaRequest("今天最高/最低温"));
+        QaVO res = qaService.answer(new QaRequest("今天最高/最低温"));
         assertTrue(res.isMatched());
         assertTrue(res.isHasData());
         assertEquals(QaService.INTENT_TODAY_EXTREMES, res.getIntent());
@@ -126,7 +127,7 @@ class QaServiceTest {
         emptyStats.setSampleCount(0);
         when(telemetryMapper.selectStatsByRange(eq("DEV-001"), any(), any())).thenReturn(emptyStats);
 
-        QaResponse noData = qaService.answer(new QaRequest("今天最高温"));
+        QaVO noData = qaService.answer(new QaRequest("今天最高温"));
         assertTrue(noData.isMatched());
         assertFalse(noData.isHasData());
         assertTrue(noData.getAnswer().contains("暂无遥测数据"));
@@ -152,7 +153,7 @@ class QaServiceTest {
         when(alertService.listAlerts(null, null, 5)).thenReturn(List.of(a));
         when(alertService.getAlertStats(null)).thenReturn(stats);
 
-        QaResponse res = qaService.answer(new QaRequest("最近告警"));
+        QaVO res = qaService.answer(new QaRequest("最近告警"));
         assertTrue(res.isMatched());
         assertTrue(res.isHasData());
         assertEquals(QaService.INTENT_RECENT_ALERTS, res.getIntent());
@@ -169,7 +170,7 @@ class QaServiceTest {
                 device("DEV-002", "走廊节点02", "offline", LocalDateTime.of(2026, 12, 14, 9, 0, 0))
         ));
 
-        QaResponse both = qaService.answer(new QaRequest("哪些设备在线/离线"));
+        QaVO both = qaService.answer(new QaRequest("哪些设备在线/离线"));
         assertTrue(both.isMatched());
         assertTrue(both.isHasData());
         assertEquals(QaService.INTENT_DEVICE_STATUS, both.getIntent());
@@ -178,11 +179,11 @@ class QaServiceTest {
         assertTrue(both.getAnswer().contains("DEV-001"));
         assertTrue(both.getAnswer().contains("DEV-002"));
 
-        QaResponse onlyOnline = qaService.answer(new QaRequest("哪些设备在线"));
+        QaVO onlyOnline = qaService.answer(new QaRequest("哪些设备在线"));
         assertTrue(onlyOnline.getAnswer().contains("DEV-001"));
         assertFalse(onlyOnline.getAnswer().contains("DEV-002"));
 
-        QaResponse onlyOffline = qaService.answer(new QaRequest("哪些设备离线"));
+        QaVO onlyOffline = qaService.answer(new QaRequest("哪些设备离线"));
         assertTrue(onlyOffline.getAnswer().contains("DEV-002"));
         assertFalse(onlyOffline.getAnswer().contains("DEV-001"));
     }
@@ -203,13 +204,13 @@ class QaServiceTest {
         when(telemetryMapper.selectRecentByDevice("DEV-001", 1)).thenReturn(List.of(latest));
         when(telemetryMapper.selectRecentByDevice("DEV-002", 1)).thenReturn(List.of());
 
-        QaResponse res = qaService.answer(new QaRequest("DEV-001最近一次上报时间"));
+        QaVO res = qaService.answer(new QaRequest("DEV-001最近一次上报时间"));
         assertTrue(res.isMatched());
         assertTrue(res.isHasData());
         assertEquals(QaService.INTENT_LAST_REPORT_TIME, res.getIntent());
         assertTrue(res.getAnswer().contains("2026-12-14 10:29:30"));
 
-        QaResponse neverReported = qaService.answer(new QaRequest("DEV-002最近一次上报时间"));
+        QaVO neverReported = qaService.answer(new QaRequest("DEV-002最近一次上报时间"));
         assertTrue(neverReported.isMatched());
         assertFalse(neverReported.isHasData());
         assertTrue(neverReported.getAnswer().contains("从未上报"));
@@ -234,9 +235,9 @@ class QaServiceTest {
 
         when(anomalyDetectionService.getAnomalyStats(null)).thenReturn(stats);
         when(anomalyDetectionService.listAnomalies(null, null, null, null, 1, 5))
-                .thenReturn(new PageResult<>(List.of(rec), 2, 1, 5));
+                .thenReturn(new PageVO<>(List.of(rec), 2, 1, 5));
 
-        QaResponse res = qaService.answer(new QaRequest("最近异常检测情况"));
+        QaVO res = qaService.answer(new QaRequest("最近异常检测情况"));
         assertTrue(res.isMatched());
         assertTrue(res.isHasData());
         assertEquals(QaService.INTENT_RECENT_ANOMALIES, res.getIntent());
@@ -251,7 +252,7 @@ class QaServiceTest {
                 device("DEV-001", "实验室节点01", "online", LocalDateTime.of(2026, 12, 14, 10, 29, 0))
         ));
 
-        QaResponse res = qaService.answer(new QaRequest("DEV-999现在温度多少", "DEV-001"));
+        QaVO res = qaService.answer(new QaRequest("DEV-999现在温度多少", "DEV-001"));
         assertTrue(res.isMatched());
         assertFalse(res.isHasData());
         assertTrue(res.getAnswer().contains("DEV-999"));
@@ -263,7 +264,7 @@ class QaServiceTest {
     void shouldRejectUnsupportedOrBlankQuestions() {
         when(telemetryService.listDevices()).thenReturn(List.of());
 
-        QaResponse res = qaService.answer(new QaRequest("明天北京会下雨吗？"));
+        QaVO res = qaService.answer(new QaRequest("明天北京会下雨吗？"));
         assertFalse(res.isMatched());
         assertFalse(res.isHasData());
         assertEquals(QaService.INTENT_UNSUPPORTED, res.getIntent());
@@ -272,5 +273,18 @@ class QaServiceTest {
 
         BizException ex = assertThrows(BizException.class, () -> qaService.answer(new QaRequest("   ")));
         assertEquals(40041, ex.getCode());
+    }
+
+    @Test
+    void shouldFilterUnresolvedAlertsBeforeLimitingResults() {
+        when(telemetryService.listDevices()).thenReturn(List.of());
+        when(alertService.getAlertStats(null)).thenReturn(new AlertStatsVO());
+
+        QaVO result = qaService.answer(new QaRequest("最近有哪些未解决告警"));
+
+        verify(alertService).listAlerts(null, "UNRESOLVED", 5);
+        assertEquals(QaService.INTENT_RECENT_ALERTS, result.getIntent());
+        assertFalse(result.isHasData());
+        assertTrue(result.getAnswer().contains("暂无未解决告警"));
     }
 }

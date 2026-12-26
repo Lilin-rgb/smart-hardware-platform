@@ -4,9 +4,9 @@ import com.hardware.platform.common.BizException;
 import com.hardware.platform.common.DateTimeParser;
 import com.hardware.platform.config.AnomalyProperties;
 import com.hardware.platform.dto.AnomalyStatsVO;
-import com.hardware.platform.dto.IngestResult;
-import com.hardware.platform.dto.PageResult;
-import com.hardware.platform.dto.TelemetryPayload;
+import com.hardware.platform.dto.IngestResultVO;
+import com.hardware.platform.dto.PageVO;
+import com.hardware.platform.dto.TelemetryRequest;
 import com.hardware.platform.entity.AnomalyRecord;
 import com.hardware.platform.entity.Telemetry;
 import com.hardware.platform.mapper.AnomalyRecordMapper;
@@ -21,6 +21,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DuplicateKeyException;
 
 import java.math.BigDecimal;
 import java.time.Clock;
@@ -42,6 +43,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -116,6 +118,7 @@ class AnomalyDetectionServiceTest {
         assertTrue(result.isPresent());
         AnomalyRecord rec = result.get();
         assertEquals(AnomalyRecord.METHOD_BOTH, rec.getMethod());
+        assertEquals("优先复核", rec.getGrade());
         assertEquals(AnomalyRecord.METRIC_TEMPERATURE, rec.getMetric());
         assertEquals(101L, rec.getTelemetryId());
         assertNotNull(rec.getZScore());
@@ -141,6 +144,7 @@ class AnomalyDetectionServiceTest {
 
         assertTrue(result.isPresent());
         assertEquals(AnomalyRecord.METHOD_THREE_SIGMA, result.get().getMethod());
+        assertEquals("观察", result.get().getGrade());
         assertEquals(AnomalyRecord.METRIC_TEMPERATURE, result.get().getMetric());
     }
 
@@ -158,6 +162,7 @@ class AnomalyDetectionServiceTest {
 
         assertTrue(result.isPresent());
         assertEquals(AnomalyRecord.METHOD_ISOLATION_FOREST, result.get().getMethod());
+        assertEquals("观察", result.get().getGrade());
         assertEquals(AnomalyRecord.METRIC_TEMP_HUMIDITY, result.get().getMetric());
     }
 
@@ -189,14 +194,15 @@ class AnomalyDetectionServiceTest {
         when(telemetryMapper.insert(any(Telemetry.class))).thenReturn(1);
 
         TelemetryService telemetryService = new TelemetryService(
-                telemetryMapper, deviceMapper, new TelemetryValidator(), null, null,
+                telemetryMapper, deviceMapper, new TelemetryValidator(),
+                mock(LatestTelemetryCache.class), mock(AlertService.class),
                 failingDetector, fixedClock, 90L
         );
-        IngestResult ingestResult = telemetryService.ingest(
-                new TelemetryPayload("DEV-001", new BigDecimal("25.50"), new BigDecimal("54.00"), 1797215400000L),
+        IngestResultVO ingestResult = telemetryService.ingest(
+                new TelemetryRequest("DEV-001", new BigDecimal("25.50"), new BigDecimal("54.00"), 1797215400000L),
                 "HTTP"
         );
-        assertEquals(IngestResult.Status.ACCEPTED, ingestResult.getStatus());
+        assertEquals(IngestResultVO.Status.ACCEPTED, ingestResult.getStatus());
         verify(telemetryMapper).insert(any(Telemetry.class));
     }
 
@@ -211,7 +217,7 @@ class AnomalyDetectionServiceTest {
         when(anomalyRecordMapper.selectPageByCondition("DEV-001", "BOTH", null, null, 10, 0))
                 .thenReturn(List.of(rec));
 
-        PageResult<AnomalyRecord> page = service.listAnomalies("DEV-001", "both", null, null, 1, 10);
+        PageVO<AnomalyRecord> page = service.listAnomalies("DEV-001", "both", null, null, 1, 10);
         assertEquals(1L, page.getTotal());
         assertEquals(1, page.getTotalPages());
         assertEquals(1, page.getRecords().size());
@@ -233,5 +239,37 @@ class AnomalyDetectionServiceTest {
         assertEquals(1L, stats.getIsolationForestCount());
         assertEquals(2L, stats.getBothCount());
         assertEquals(100, stats.getWindowSize());
+    }
+
+    @Test
+    void shouldIgnoreDuplicateAnomalyWithoutWritingSecondRecord() {
+        LocalDateTime now = LocalDateTime.now(fixedClock);
+        when(telemetryMapper.selectRecentBefore("DEV-001", now, 100)).thenReturn(makeHistory(100, now));
+        when(anomalyRecordMapper.insert(any(AnomalyRecord.class))).thenThrow(new DuplicateKeyException("重复记录"));
+
+        assertTrue(service.detectAndRecord(makeSample(101L, "34.15", "55.20", now)).isEmpty());
+        verify(anomalyRecordMapper).insert(any(AnomalyRecord.class));
+    }
+
+    @Test
+    void shouldSkipDatabaseWorkWhenDetectionIsDisabled() {
+        properties.setEnabled(false);
+        service.detectAsync(makeSample(101L, "34.15", "55.20", LocalDateTime.now(fixedClock)));
+        verifyNoInteractions(telemetryMapper, anomalyRecordMapper);
+    }
+
+    @Test
+    void shouldRejectReversedAnomalyTimeRange() {
+        LocalDateTime now = LocalDateTime.now(fixedClock);
+        assertThrows(IllegalArgumentException.class,
+                () -> service.listAnomalies("DEV-001", null, now, now.minusMinutes(1), 1, 10));
+        verifyNoInteractions(anomalyRecordMapper);
+    }
+
+    @Test
+    void shouldRejectOverflowingPageOffsetBeforeQuery() {
+        assertThrows(IllegalArgumentException.class,
+                () -> service.listAnomalies(null, null, null, null, Integer.MAX_VALUE, 200));
+        verifyNoInteractions(anomalyRecordMapper);
     }
 }

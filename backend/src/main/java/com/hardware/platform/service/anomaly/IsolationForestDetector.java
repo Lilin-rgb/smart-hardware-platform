@@ -10,18 +10,21 @@ import java.util.Locale;
 import java.util.Random;
 
 /**
- * 纯 Java 轻量二维孤立森林（Isolation Forest）异常检测器（Phase 3 加分项）。
+ * 纯 Java 轻量二维孤立森林（Isolation Forest）异常检测器。
  * <p>
  * 算法依据 Liu, Ting &amp; Zhou (2008)：
  * - 特征维度：二维 (temperature, humidity)，无需引入 Python 服务或第三方机器学习依赖；
  * - 每次评估将新样本点与最近 N 条历史样本合并建树（每棵隔离树随机选择特征维度并在节点区间内随机切分），
  *   孤立点（离群点）通常在极浅深度即被切分隔离，平均路径长度 E(h(x)) 显著短于正常点；
  * - 异常分数 s(x, ψ) = 2^(-E(h(x)) / c(ψ)) ∈ (0, 1]，分数越接近 1 越异常；
- *   超过 scoreThreshold（默认 0.65）即判定为异常。
+ *   达到 scoreThreshold（默认 0.65）即判定为异常。
  */
 @Component
 public class IsolationForestDetector {
 
+    private static final int MINIMUM_HISTORY = 4;
+    private static final int MINIMUM_TREES = 10;
+    private static final long TREE_SEED_STRIDE = 31L;
     private static final double EULER_MASCHERONI = 0.5772156649;
     private static final double SPLIT_EPSILON = 1e-9;
 
@@ -33,7 +36,7 @@ public class IsolationForestDetector {
                                         int subSampleSize,
                                         double scoreThreshold,
                                         long randomSeed) {
-        int effectiveMin = Math.max(4, minSamples);
+        int effectiveMin = Math.max(MINIMUM_HISTORY, minSamples);
         if (history == null || currentTemp == null || currentHum == null) {
             return IsolationForestResult.insufficient(0, effectiveMin,
                     "孤立森林输入数据不完整，跳过判定");
@@ -69,14 +72,14 @@ public class IsolationForestDetector {
                                               int subSampleSize,
                                               double scoreThreshold,
                                               long randomSeed) {
-        int trees = Math.max(10, numTrees);
+        int trees = Math.max(MINIMUM_TREES, numTrees);
         int totalPoints = historyPoints.size() + 1;
         int psi = Math.max(2, Math.min(subSampleSize, totalPoints));
         int maxDepth = Math.max(1, (int) Math.ceil(Math.log(psi) / Math.log(2.0)));
 
         double totalPathLength = 0.0;
         for (int t = 0; t < trees; t++) {
-            Random rng = new Random(randomSeed + 31L * t);
+            Random rng = new Random(randomSeed + TREE_SEED_STRIDE * t);
             List<double[]> sample = drawSubSample(historyPoints, target, psi, rng);
             IsolationNode root = buildTree(sample, 0, maxDepth, rng);
             totalPathLength += pathLength(target, root, 0);

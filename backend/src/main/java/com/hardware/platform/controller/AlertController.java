@@ -13,9 +13,6 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
 
-/**
- * 告警管理接口：查询告警列表、确认告警、解决告警与告警统计。
- */
 @RestController
 @RequestMapping("/api/alerts")
 public class AlertController {
@@ -26,9 +23,6 @@ public class AlertController {
         this.alertService = alertService;
     }
 
-    /**
-     * 告警列表查询（最新触发在前），支持按 deviceId、status（TRIGGERED/ACKED/RESOLVED）过滤。
-     */
     @GetMapping
     public ApiResponse<List<Alert>> listAlerts(
             @RequestParam(value = "deviceId", required = false) String deviceId,
@@ -37,25 +31,16 @@ public class AlertController {
         return ApiResponse.ok(alertService.listAlerts(deviceId, status, limit));
     }
 
-    /**
-     * 确认告警（TRIGGERED -> ACKED）。
-     */
     @PostMapping("/{id}/ack")
     public ApiResponse<Alert> acknowledgeAlert(@PathVariable("id") Long id) {
         return ApiResponse.ok(alertService.acknowledgeAlert(id));
     }
 
-    /**
-     * 解决告警（TRIGGERED / ACKED -> RESOLVED）。
-     */
     @PostMapping("/{id}/resolve")
     public ApiResponse<Alert> resolveAlert(@PathVariable("id") Long id) {
         return ApiResponse.ok(alertService.resolveAlert(id));
     }
 
-    /**
-     * 告警统计：当日告警数、未处理数（TRIGGERED + ACKED）、待确认数与已确认数。
-     */
     @GetMapping("/stats")
     public ApiResponse<AlertStatsVO> getAlertStats(
             @RequestParam(value = "deviceId", required = false) String deviceId) {

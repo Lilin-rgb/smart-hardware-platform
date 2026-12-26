@@ -1,10 +1,10 @@
 package com.hardware.platform.service;
 
 import com.hardware.platform.common.BizException;
-import com.hardware.platform.common.DateTimeParser;
 import com.hardware.platform.config.AnomalyProperties;
 import com.hardware.platform.dto.AnomalyStatsVO;
-import com.hardware.platform.dto.PageResult;
+import com.hardware.platform.dto.InputLimits;
+import com.hardware.platform.dto.PageVO;
 import com.hardware.platform.entity.AnomalyRecord;
 import com.hardware.platform.entity.Telemetry;
 import com.hardware.platform.mapper.AnomalyRecordMapper;
@@ -15,7 +15,6 @@ import com.hardware.platform.service.anomaly.ThreeSigmaDetector;
 import com.hardware.platform.service.anomaly.ThreeSigmaDetector.ThreeSigmaResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
@@ -26,23 +25,20 @@ import java.time.Clock;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 
-/**
- * 统计异常检测编排与查询服务：
- * <p>
- * 1. 双方法融合关系：固定 3σ 为主方法，二维孤立森林（温度+湿度）为加分方法；两者「任一命中即记录」，
- *    并在 anomaly_record.method 字段明确标注来源（THREE_SIGMA / ISOLATION_FOREST / BOTH）；
- * 2. 异步非阻塞与降级策略：遥测入库后经由独立有界线程池（anomalyExecutor）异步检测，
- *    任何异常（数据库抖动、算法异常、线程池队列满）均捕获降级并记 WARN 日志，绝不影响遥测入库主链路；
- * 3. 提供分页查询（支持按设备、检出方法、时间范围筛选）与统计汇总接口。
- */
+/** 两种算法任一命中即留档，记录来源供后台分级复核。 */
 @Service
 public class AnomalyDetectionService {
 
     private static final Logger log = LoggerFactory.getLogger(AnomalyDetectionService.class);
 
+    private static final int INVALID_METHOD = 40031;
+    private static final int Z_SCORE_SCALE = 3;
+    private static final int FOREST_SCORE_SCALE = 4;
+    private static final int REASON_LENGTH = 512;
     private static final int DEFAULT_PAGE = 1;
     private static final int DEFAULT_SIZE = 20;
     private static final int MAX_SIZE = 200;
@@ -59,22 +55,12 @@ public class AnomalyDetectionService {
     private final AnomalyProperties properties;
     private final Clock clock;
 
-    @Autowired
     public AnomalyDetectionService(TelemetryMapper telemetryMapper,
                                    AnomalyRecordMapper anomalyRecordMapper,
                                    ThreeSigmaDetector threeSigmaDetector,
                                    IsolationForestDetector isolationForestDetector,
-                                   AnomalyProperties properties) {
-        this(telemetryMapper, anomalyRecordMapper, threeSigmaDetector, isolationForestDetector,
-                properties, Clock.system(DateTimeParser.DEFAULT_ZONE));
-    }
-
-    AnomalyDetectionService(TelemetryMapper telemetryMapper,
-                            AnomalyRecordMapper anomalyRecordMapper,
-                            ThreeSigmaDetector threeSigmaDetector,
-                            IsolationForestDetector isolationForestDetector,
-                            AnomalyProperties properties,
-                            Clock clock) {
+                                   AnomalyProperties properties,
+                                   Clock clock) {
         this.telemetryMapper = telemetryMapper;
         this.anomalyRecordMapper = anomalyRecordMapper;
         this.threeSigmaDetector = threeSigmaDetector;
@@ -83,25 +69,16 @@ public class AnomalyDetectionService {
         this.clock = clock;
     }
 
-    /**
-     * 遥测入库后的异步检测入口（运行于独立线程池 anomalyExecutor）。
-     * 捕获所有 Throwable 避免未处理异常影响线程池稳定性或干扰入库主流程。
-     */
     @Async("anomalyExecutor")
     public void detectAsync(Telemetry telemetry) {
         try {
             detectAndRecord(telemetry);
-        } catch (Throwable ex) {
+        } catch (RuntimeException ex) {
             log.warn("[异常检测降级] 异步检测执行失败，已忽略并保持遥测入库正常: deviceId={}, err={}",
                     telemetry != null ? telemetry.getDeviceId() : null, ex.getMessage());
         }
     }
 
-    /**
-     * 对单条遥测记录执行固定 3σ + 二维孤立森林联合判定，并在命中时落库 anomaly_record。
-     *
-     * @return 若命中异常并落库则返回对应 AnomalyRecord；若未启用、样本不足或判定正常则返回 Optional.empty()
-     */
     public Optional<AnomalyRecord> detectAndRecord(Telemetry telemetry) {
         if (!properties.isEnabled() || telemetry == null || telemetry.getDeviceId() == null
                 || telemetry.getRecordedAt() == null) {
@@ -172,13 +149,13 @@ public class AnomalyDetectionService {
         record.setDeviceId(telemetry.getDeviceId());
         record.setMetric(metric);
         record.setMethod(method);
-        record.setTemperature(telemetry.getTemperature().setScale(2, RoundingMode.HALF_UP));
-        record.setHumidity(telemetry.getHumidity().setScale(2, RoundingMode.HALF_UP));
-        record.setZScore(BigDecimal.valueOf(sigmaRes.getMaxZScore()).setScale(3, RoundingMode.HALF_UP));
+        record.setTemperature(telemetry.getTemperature().setScale(InputLimits.SCALE, RoundingMode.HALF_UP));
+        record.setHumidity(telemetry.getHumidity().setScale(InputLimits.SCALE, RoundingMode.HALF_UP));
+        record.setZScore(BigDecimal.valueOf(sigmaRes.getMaxZScore()).setScale(Z_SCORE_SCALE, RoundingMode.HALF_UP));
         if (ifRes != null && ifRes.isSufficientSamples()) {
-            record.setIforestScore(BigDecimal.valueOf(ifRes.getScore()).setScale(4, RoundingMode.HALF_UP));
+            record.setIforestScore(BigDecimal.valueOf(ifRes.getScore()).setScale(FOREST_SCORE_SCALE, RoundingMode.HALF_UP));
         }
-        record.setReason(truncate(reason, 500));
+        record.setReason(truncate(reason, REASON_LENGTH));
         record.setRecordedAt(telemetry.getRecordedAt());
         record.setDetectedAt(now);
 
@@ -196,22 +173,18 @@ public class AnomalyDetectionService {
         }
     }
 
-    /**
-     * 分页查询异常检测记录（最新采集时间在前）。
-     */
-    public PageResult<AnomalyRecord> listAnomalies(String deviceId,
-                                                   String method,
-                                                   LocalDateTime start,
-                                                   LocalDateTime end,
-                                                   Integer page,
-                                                   Integer size) {
+    public PageVO<AnomalyRecord> listAnomalies(String deviceId,
+                                               String method,
+                                               LocalDateTime start,
+                                               LocalDateTime end,
+                                               Integer page,
+                                               Integer size) {
         String cleanDeviceId = (deviceId == null || deviceId.isBlank()) ? null : deviceId.trim();
         String cleanMethod = null;
         if (method != null && !method.isBlank()) {
-            cleanMethod = method.trim().toUpperCase();
+            cleanMethod = method.trim().toUpperCase(Locale.ROOT);
             if (!VALID_METHODS.contains(cleanMethod)) {
-                throw new BizException(40031,
-                        "不支持的异常检出方法筛选值: " + method + "（仅支持 THREE_SIGMA / ISOLATION_FOREST / BOTH）");
+                throw new BizException(INVALID_METHOD, "不支持该异常检测方法");
             }
         }
         if (start != null && end != null && start.isAfter(end)) {
@@ -220,6 +193,9 @@ public class AnomalyDetectionService {
 
         int effectivePage = (page == null || page < 1) ? DEFAULT_PAGE : page;
         int effectiveSize = (size == null || size < 1) ? DEFAULT_SIZE : Math.min(size, MAX_SIZE);
+        if (effectivePage - 1 > Integer.MAX_VALUE / effectiveSize) {
+            throw new IllegalArgumentException("页码超出范围");
+        }
         int offset = (effectivePage - 1) * effectiveSize;
 
         long total = anomalyRecordMapper.countByCondition(cleanDeviceId, cleanMethod, start, end);
@@ -227,12 +203,9 @@ public class AnomalyDetectionService {
                 ? List.of()
                 : anomalyRecordMapper.selectPageByCondition(cleanDeviceId, cleanMethod, start, end, effectiveSize, offset);
 
-        return new PageResult<>(records, total, effectivePage, effectiveSize);
+        return new PageVO<>(records, total, effectivePage, effectiveSize);
     }
 
-    /**
-     * 汇总异常检测统计信息（总量、今日量、各检出方法分布与配置参数）。
-     */
     public AnomalyStatsVO getAnomalyStats(String deviceId) {
         String cleanDeviceId = (deviceId == null || deviceId.isBlank()) ? null : deviceId.trim();
         LocalDate today = LocalDate.now(clock);

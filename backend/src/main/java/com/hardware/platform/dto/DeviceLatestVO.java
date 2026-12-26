@@ -3,25 +3,27 @@ package com.hardware.platform.dto;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
-/**
- * 设备最新数据视图对象：
- * 同时携带上一条记录的温湿度（prevTemperature / prevHumidity），
- * 让前端首次打开页面即可准确渲染「上升/下降/持平」趋势箭头，无需等两次轮询。
- */
 public class DeviceLatestVO {
 
     private String deviceId;
     private String name;
     private String location;
     private String status;
+    private boolean stale;
     private LocalDateTime lastSeen;
-
     private BigDecimal temperature;
     private BigDecimal humidity;
     private LocalDateTime recordedAt;
-
     private BigDecimal prevTemperature;
     private BigDecimal prevHumidity;
+
+    public boolean isStale() {
+        return stale;
+    }
+
+    public void setStale(boolean stale) {
+        this.stale = stale;
+    }
 
     public String getDeviceId() {
         return deviceId;

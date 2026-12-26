@@ -2,9 +2,6 @@ package com.hardware.platform.dto;
 
 import java.time.LocalDateTime;
 
-/**
- * 异常检测统计视图对象（对应 GET /api/anomalies/stats）。
- */
 public class AnomalyStatsVO {
 
     private String deviceId;

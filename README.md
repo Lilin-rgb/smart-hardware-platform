@@ -1,256 +1,126 @@
-# 智能硬件数据平台（Smart Hardware Platform）
+# 智能硬件数据平台 v5
 
-> **一句话简介**：STM32F103 采集 DHT11 温湿度 → ESP-01S WiFi / 模拟器 MQTT 上云 → Spring Boot 后端存储/缓存/告警/统计异常检测/受限问答 → Vue 3 Liquid Glass 实时监控看板 → Docker Compose 全套一键编排。  
-> 当前已完成 **第 3 阶段（固定 3σ + 纯 Java 孤立森林异常检测、受限模板问答、历史曲线图例修复、Docker 全栈部署准备）**。
+STM32F103 读取 DHT11 温湿度，ESP-01S 通过 MQTT 发布数据。也可用 Python 模拟器演示。后端使用 Java 17、Spring Boot 3、MyBatis-Plus 和 Paho，将采样写入 MySQL 8，用 Redis 7 缓存最新值。Vue 3、TypeScript、Vite 和 ECharts 构成监控看板。
 
----
+查看[本轮验收报告](REPORT-V5.md)、[登录页](docs/screenshots-v5/login.png)、[桌面看板](docs/screenshots-v5/dashboard.png)和[移动看板](docs/screenshots-v5/dashboard-mobile.png)。截图使用预置演示数据，无真机持续上报，因此显示“数据过期”。新库不会自动装入这些记录。
 
-## 1. 系统架构与数据链路
+## 准备账号和环境
 
-```text
-           ┌───────────────────────────────────────────────────────────┐
-           │ 数据采集端（二选一 / 共用统一 JSON Payload 与主题）         │
-           │  1) Python 模拟设备：simulator/simulator.py（断网落盘补发） │
-           │  2) STM32F103 + DHT11：firmware/（ESP-01S 或串口直连桥接） │
-           └───────────────────┬──────────────────────────┬────────────┘
-                  主链路 MQTT  │                          │ 备用链路 HTTP POST
-       device/{id}/telemetry   │                          │ /api/telemetry
-                               ▼                          │
-                 ┌────────────────────────┐               │
-                 │  MQTT Broker (1883)    │               │
-                 │  本机 Mosquitto /      │               │
-                 │  Docker 版 EMQX 5.8    │               │
-                 └─────────────┬──────────┘               │
-                               │ Eclipse Paho             │
-                               ▼                          ▼
-          ┌─────────────────────────────────────────────────────────────┐
-          │            Spring Boot 3.2 后端服务 (:8080)                  │
-          │  ┌─────────────────┐     ┌───────────────────────────────┐  │
-          │  │ MqttSubscriber  │────▶│ TelemetryService.ingest()     │  │
-          │  │ (断线自动重连)   │     │ 1. 合法范围与空值校验          │  │
-          │  └─────────────────┘     │ 2. MySQL 唯一索引幂等去重      │  │
-          │                          │ 3. 更新心跳 / 90s 在线判定     │  │
-          │  ┌─────────────────┐     │ 4. Write-Through 写穿 Redis   │  │
-          │  │ REST Controller │     │ 5. AlertService 阈值告警判定   │  │
-          │  │ 设备/告警/异常   │     │ 6. 异步异常检测（3σ+孤立森林） │  │
-          │  │ /受限问答(/qa)  │     └───────────┬────────────┬──────┘  │
-          │  └────────┬────────┘                 │            │         │
-          └───────────┼──────────────────────────┼────────────┼─────────┘
-                      │ REST JSON                ▼            ▼
-                      │ (5 秒轮询)    ┌──────────────────┐ ┌────────────────────┐
-                      │              │ MySQL 8 (:3306)  │ │ Redis 7 (:6379)    │
-                      │              │ device/telemetry │ │ device:{id}:latest │
-                      │              │ alert/           │ │ TTL 60s（故障降级） │
-                      │              │ anomaly_record   │ └────────────────────┘
-                      ▼              └──────────────────┘
-          ┌─────────────────────────────────────────────────────────────┐
-          │    Vue 3 + Element Plus + ECharts Liquid Glass 看板 (:5173) │
-          │  实时指标 · 当日统计 · 双轴曲线(异常打点) · 受限智能问答 ·    │
-          │  统计异常检测面板 · 阈值告警中心 · 设备管理 · 深/浅双主题     │
-          └─────────────────────────────────────────────────────────────┘
+以下命令从仓库根目录执行。本机开发和 Docker Compose 两种启动方式任选一种。已有实例在运行时直接访问看板，避免重复占用端口。
+
+首次配置时创建仅自己可读写的文件。已有 `.env` 时直接编辑，保留原值。
+
+```bash
+(umask 077 && cp -n .env.example .env)
+chmod 600 .env
 ```
 
-### 数据链路与可靠性设计
+按[环境变量模板](.env.example)填写。启动脚本会在 Bash 中加载该文件，只使用可信内容。密码由环境变量提供，勿提交 `.env`，勿在 `VITE_` 变量中放入凭据。
 
-| 环节 | 实现方式 | 设计意图（答辩/面试要点） |
+| 固定账号 | 密码变量 | 权限 |
 | --- | --- | --- |
-| 主上报链路 | MQTT QoS 1，主题 `device/+/telemetry` | 轻量低功耗、支持设备断网重连，天然契合 ESP-01S 等嵌入式设备 |
-| 备用上报链路 | `POST /api/telemetry`（与 MQTT 共用 `TelemetryService.ingest()`） | Broker 维护、端口受限或 STM32 串口直连桥接时，校验、缓存、告警与异常检测零重复 |
-| 数据清洗校验 | 温度 `[-40, 80]℃`、湿度 `[0, 100]%`、空值丢弃并记日志 | 过滤 DHT11 偶发 CRC 异常/电源毛刺导致的脏数据 |
-| 幂等去重 | MySQL 复合唯一索引 `uk_device_recorded(device_id, recorded_at)` + 捕获 `DuplicateKeyException` | 解决 MQTT QoS 1 重发、HTTP 重试或断网补发造成的重复入库 |
-| 断网缓存补发 | 模拟器 `OfflineBufferQueue` 内存 FIFO + JSONL 落盘（`buffer_{deviceId}.jsonl`），恢复后按序补发 | 模拟边缘端弱网/断网 30 秒以上不丢数，配合后端唯一索引保证零丢包、零重复 |
-| 在线状态判定 | `last_seen` 距今 ≤ 90 秒为 `online`，超时为 `offline` + 定时任务同步 DB | 兼顾查询实时性与数据库状态一致性 |
+| `admin` | `ADMIN_PASSWORD` | 可管理设备、修改阈值、处理告警、查看操作日志，也可查询、问答和导出 |
+| `viewer` | `VIEWER_PASSWORD` | 可查询、问答和导出，不能改动业务数据或查看操作日志 |
 
----
+两个密码各至少 12 位且互不相同，缺失或不合规时后端拒绝启动。会话默认空闲超时为 30 分钟（`SESSION_TIMEOUT`），过期后下一次受保护请求会返回登录页。
 
-## 2. 核心功能设计
-
-### 2.1 统计异常检测（第 3 阶段：`AnomalyDetectionService`）
-
-依据预研对比实验结论（固定 3σ 与孤立森林零误报命中全部尖峰，滑动窗口 Z-score 在安静窗口易误报故不接入）：
-
-- **主方法：固定 3σ（`ThreeSigmaDetector`）**：按设备取当前采样点之前的最近 `N` 条历史遥测（`ANOMALY_WINDOW_SIZE`，默认 `100`；少于 `ANOMALY_MIN_SAMPLES` 默认 `20` 条时不判定并记录样本不足说明），分别计算温度、湿度的均值 `μ` 与样本标准差 `σ`，超出 `μ ± 3σ` 即判为异常。
-- **加分方法：纯 Java 二维孤立森林（`IsolationForestDetector`）**：零 Python 服务、零外部机器学习依赖，基于温度与湿度二维特征构建随机隔离树（默认 `64` 棵树、子样本 `128`、分数阈值 `0.65`），计算标准化孤立分数 `s(x, ψ) = 2^(-E(h(x))/c(ψ))`，可识别单维超界与温湿度二维联合离群点。
-- **双方法融合策略**：两者**任一命中即落库** `anomaly_record` 表，并在 `method` 字段明确标注来源：`THREE_SIGMA`（仅 3σ）、`ISOLATION_FOREST`（仅孤立森林）或 `BOTH`（双法共同命中）。
-- **异步非阻塞与降级保护**：遥测入库后通过独立有界线程池 `anomalyExecutor`（`@Async`）异步执行检测；线程池队列满或检测内部任何故障均捕获并记 `WARN` 降级，**绝不拖慢或影响遥测入库主流程**。
-
-### 2.2 受限模板问答（第 3 阶段：`QaService` / `POST /api/qa`）
-
-- 纯规则模板解析，**不接入任何大模型 API**，所有回答均严格取自 MySQL 真实查询结果。
-- 支持意图：
-  - `「<设备>现在温度/湿度多少」`
-  - `「今天最高/最低温」`（及湿度/均值）
-  - `「最近告警」`（含未处理告警筛选）
-  - `「哪些设备在线/离线」`
-  - `「<设备>最近一次上报时间」`
-  - `「最近异常检测情况」`
-- **不编造原则**：目标设备不存在、数据库无记录或超出模板范围的问题，一律明确说明无法回答并给出支持的提问示例。
-
-### 2.3 阈值告警引擎（第 2 阶段：`AlertService`）
-
-- 阈值全部外部化配置（默认温度 `0~35℃`、湿度 `20~85%RH`），边界值不算超限。
-- 连续 `3` 次超限触发告警，触发后 `10` 分钟冷却期内不重复落库；超限幅度 `≤ 5` 为 `warning`，`> 5` 为 `critical`；状态流转 `TRIGGERED → ACKED → RESOLVED`。
-
-### 2.4 Redis 热点缓存与降级（第 2 阶段：`LatestTelemetryCache`）
-
-- Key：`device:{deviceId}:latest`（TTL `60s`），采用 Write-Through 写穿 + Cache-Aside 读取回填；Redis 宕机时仅记 `WARN` 自动回落 MySQL，恢复后自动回填。
-
-### 2.5 设备管理与固件（第 2 阶段）
-
-- 支持设备增删改查；`deviceId` 全局唯一，存在历史遥测数据的设备禁止删除（`code=40902`）。
-- 嵌入式固件源码与接线文档见 [firmware/README.md](file:///home/hatch/workspace/smart-hardware-platform/firmware/README.md)（仅做交叉编译检查，尚未真机烧录）。
-
----
-
-## 3. 技术栈
-
-| 模块 | 技术栈 | 说明 |
-| --- | --- | --- |
-| 后端框架 | Java 17 + Spring Boot 3.2.12 + Maven | 企业校招主流 LTS 栈，与 MyBatis-Plus 3.5.x 兼容 |
-| 持久层 | MyBatis-Plus 3.5.7 + MySQL 8.0 | 单表 CRUD + 历史范围、分页与聚合统计查询 |
-| 缓存组件 | Redis 7（Spring Data Redis） | 热点最新值缓存（TTL 60s），支持无感降级 MySQL 与恢复回填 |
-| MQTT 客户端/Broker | Eclipse Paho v3 + 本机 Mosquitto / Docker 版 EMQX 5.8 | 严格兼容 MQTT 3.1.1，代码零修改切换 |
-| 异常检测与问答 | 纯 Java 3σ + 纯 Java 二维孤立森林 + 规则模板问答 | 轻量内嵌后端，无额外 Python 推理服务依赖 |
-| 前端框架 | Vue 3 + Vite 6 + TypeScript + Element Plus + ECharts + Axios | Apple Liquid Glass 磨砂玻璃视觉，支持深/浅双主题 |
-| 容器编排 | Docker Compose + Multi-stage Dockerfile + Nginx | MySQL / Redis / EMQX / 后端 / 前端全套一键编排与健康检查 |
-
----
-
-## 4. 仓库目录结构
-
-```text
-smart-hardware-platform/
-├── backend/                  # Spring Boot 3 后端（含 Dockerfile、异常检测、受限问答、单元测试）
-│   ├── Dockerfile
-│   └── src/main/resources/db/schema.sql
-├── frontend/                 # Vue 3 Liquid Glass 看板（含 Dockerfile、nginx.conf、异常/问答组件）
-│   ├── Dockerfile
-│   └── nginx.conf
-├── simulator/                # Python DHT11 模拟设备（含断网 JSONL 缓存按序补发）
-├── firmware/                 # STM32F103 + DHT11 + ESP-01S 固件 C 源码与编译检查脚本
-├── docs/
-│   ├── PHASE1-BRIEF.md / phase1-verify.md
-│   ├── PHASE2-BRIEF.md / phase2-verify.md
-│   └── PHASE3-BRIEF.md / phase3-verify.md
-├── docker-compose.yml        # 一键编排 MySQL 8 + Redis 7 + EMQX 5.8 + 后端 + 前端
-├── .env.example              # 完整环境变量模板（无任何硬编码密码）
-├── .gitignore
-└── README.md
-```
-
----
-
-## 5. 数据库设计
-
-完整建表语句见 [schema.sql](file:///home/hatch/workspace/smart-hardware-platform/backend/src/main/resources/db/schema.sql)：
-
-| 表名 | 核心字段 | 关键索引与说明 |
-| --- | --- | --- |
-| `device` | `id`, `device_id`, `name`, `location`, `status`, `last_seen` | `uk_device_id(device_id)`，预置默认设备 `DEV-001` |
-| `telemetry` | `id`, `device_id`, `temperature`, `humidity`, `recorded_at`, `created_at` | `uk_device_recorded(device_id, recorded_at)` 去重兼范围索引；`idx_recorded_at` |
-| `alert` | `id`, `device_id`, `metric`, `value`, `threshold`, `level`, `message`, `status`, `triggered_at`, `resolved_at` | `idx_alert_device_time`、`idx_alert_status`，记录人工阈值告警与处理状态 |
-| `anomaly_record` | `id`, `telemetry_id`, `device_id`, `metric`, `method`, `temperature`, `humidity`, `z_score`, `iforest_score`, `reason`, `recorded_at`, `detected_at` | `uk_anomaly_device_recorded`、`idx_anomaly_device_time`、`idx_anomaly_method`，记录 3σ / 孤立森林统计异常 |
-
----
-
-## 6. REST 接口总览
-
-统一返回格式：`{"code":0,"msg":"ok","data":{...}}`
-
-| 接口 | 说明 |
+| 配置 | 填写方式 |
 | --- | --- |
-| `POST /api/telemetry` | HTTP 备用上报（与 MQTT 共用校验、去重、缓存、告警与异步异常检测） |
-| `GET /api/devices` | 设备列表及实时在线状态（90 秒未上报判 `offline`） |
-| `POST /api/devices` | 新增设备（`deviceId` 唯一，重复返回 `code=40901`） |
-| `PUT /api/devices/{deviceId}` | 编辑设备名称与部署位置 |
-| `DELETE /api/devices/{deviceId}` | 删除设备（有遥测历史数据时拒绝删除，返回 `code=40902`） |
-| `GET /api/devices/latest` | 每台设备最新一条数据及上一条数值（优先走 Redis，故障降级 MySQL 并回填） |
-| `GET /api/devices/{deviceId}/history?start=&end=` | 按时间范围查询历史曲线（默认近 1 小时） |
-| `GET /api/devices/{deviceId}/recent?limit=20` | 查询最新 20 条记录 |
-| `GET /api/stats?deviceId=` | 当日最高 / 最低 / 平均温湿度、采样数及当日/未处理告警数 |
-| `GET /api/alerts?deviceId=&status=&limit=20` | 阈值告警列表查询（支持按设备与状态过滤） |
-| `POST /api/alerts/{id}/ack` | 确认告警（`TRIGGERED → ACKED`） |
-| `POST /api/alerts/{id}/resolve` | 解决告警（`TRIGGERED / ACKED → RESOLVED`） |
-| `GET /api/alerts/stats?deviceId=` | 当日告警数、未处理数、待确认数与已确认数 |
-| `GET /api/anomalies?deviceId=&method=&start=&end=&page=1&size=20` | 分页查询统计异常检测记录（支持按设备、检出方法与时间筛选） |
-| `GET /api/anomalies/stats?deviceId=` | 统计异常总数、今日异常数及 `THREE_SIGMA` / `ISOLATION_FOREST` / `BOTH` 分布 |
-| `POST /api/qa` | 受限模板问答（请求体 `{"question":"...","deviceId":"可选"}`） |
-| `GET /api/system/status` | 后端 MQTT 订阅状态与 Redis 连通状态 |
+| MySQL | `DB_HOST=127.0.0.1`、`DB_PORT=3306`、`DB_NAME=smart_hardware`、`DB_USER=iot`，填写 `DB_PASS`。Compose 还需 `DB_ROOT_PASS` |
+| Redis | `REDIS_HOST=127.0.0.1`、`REDIS_PORT=6379`，按服务配置填写 `REDIS_PASS`，无认证时留空 |
+| MQTT | `MQTT_HOST=127.0.0.1`、`MQTT_PORT=1883`，按代理配置填写 `MQTT_USER`、`MQTT_PASS`。保持 `MQTT_TOPIC=device/+/telemetry` |
+| 网络 | 本机后端用 `SERVER_PORT`，默认 8080。Vite 默认将同源 `/api` 转到该端口。若需覆盖，在 `VITE_API_TARGET` 中填含协议和端口的地址，末尾不加 `/api` |
+| 容器 | 填写 `EMQX_DASHBOARD_PASS`。控制台密码和 MQTT 客户端认证独立。宿主机端口由 `BACKEND_PORT`、`FRONTEND_PORT` 控制，默认 8080、5173 |
 
----
+## 本机开发
 
-## 7. 启动步骤
+准备 JDK 17、Maven 3.9、Node.js 24 和 npm，确保 `java`、`mvn`、`node` 在执行路径中。启动本机 MySQL 8、Redis 7 和 Mosquitto 或 EMQX。先创建目标数据库，授权应用账号读写，建表时还需相应建表和外键权限。
 
-### 7.1 准备环境变量（必做）
+首次使用或从 v3 升级前备份数据库，在目标库执行[建表脚本](backend/src/main/resources/db/schema.sql)。脚本保留 v3 的四张表，补建 `device_threshold` 和 `operation_log`。它不会创建或切换数据库。
 
 ```bash
-cp .env.example .env
-# 编辑 .env，将所有 <your-...-password> 占位符替换为你的本地密码：
-#   - DB_PASS（MySQL 应用账号密码）
-#   - DB_ROOT_PASS（MySQL root 密码）
-#   - REDIS_PASS（Redis 密码，本地无密码服务可留空）
-#   - EMQX_DASHBOARD_PASS（EMQX 控制台登录密码）
-# 切勿将 .env 提交到 Git！
+(
+  set -a
+  source .env
+  set +a
+  MYSQL_PWD="$DB_PASS" mysql --default-character-set=utf8mb4 \
+    -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$DB_NAME" \
+    < backend/src/main/resources/db/schema.sql
+)
 ```
 
-### 7.2 方式 A：Docker Compose 一键启动全套服务（推荐）
-
-`docker-compose.yml` 已包含 **MySQL 8、Redis 7、EMQX 5.8（MQTT Broker）、Spring Boot 后端、Vue 3 + Nginx 前端** 全套 5 个服务，配置了逐级健康检查（`mysql / redis / emqx` 健康 → 启动 `backend` → `backend` 健康 → 启动 `frontend`）：
+在第一个终端运行后端。脚本加载根目录 `.env`，执行 Maven 打包并启动 JAR。打包跳过测试，验收命令见下文。
 
 ```bash
-# 1. 确认已完成 7.1 步骤并填写根目录 .env
-# 2. 一键构建并后台拉起全套服务
+./backend/start.sh
+```
+
+在第二个终端启动前端。首次缺少依赖目录时脚本会运行 `npm ci`。
+
+```bash
+curl -fsS http://127.0.0.1:8080/api/health
+./frontend/start.sh
+```
+
+打开[本机看板](http://127.0.0.1:5173)，登录后查看 MQTT 和 Redis 状态。健康检查只检查服务和数据库访问，连接状态另见 `GET /api/system/status`。
+
+## Docker Compose
+
+先完成环境配置。新数据卷首次启动时 MySQL 自动执行建表脚本。容器内后端通过服务名 `mysql`、`redis`、`emqx` 连接，前端用 Nginx 代理 `/api`。
+
+已有 v3 数据卷时，请在完整启动前备份并确认卷名与目标库。先单独启动 MySQL，等待健康检查通过后再补表，最后启动整套服务。
+
+```bash
+docker compose up -d mysql
+docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -u root "$MYSQL_DATABASE"' < backend/src/main/resources/db/schema.sql
+```
+
+新库或已补表的旧库均可按以下命令启动。
+
+```bash
+docker compose config --quiet
 docker compose up -d --build
-
-# 3. 查看各容器健康状态（等待 5 个服务均为 healthy）
 docker compose ps
-
-# 4. 访问系统
-#   - 实时监控看板：http://localhost:5173  （可通过 .env 中 FRONTEND_PORT 修改）
-#   - 后端状态接口：http://localhost:8080/api/system/status
-#   - EMQX 控制台： http://localhost:18083
-
-# 5. （可选）启动 Python 模拟设备向 1883 端口灌入仿真温湿度数据
-cd simulator && ./start.sh
-
-# 6. 停止并清理容器（保留数据卷；如需清库可加 -v）
-docker compose down
 ```
 
-### 7.3 方式 B：本机原生开发模式（Linux / Windows）
+查看[看板](http://127.0.0.1:5173)和 [EMQX 控制台](http://127.0.0.1:18083)。端口如有修改请相应调整。演示结束可执行 `docker compose down` 保留数据卷。默认 MQTT 只绑定回环地址，实物联调见[报告中的接线和网络步骤](REPORT-V5.md)。
+
+## 接入数据
+
+没有硬件时，另开终端运行以下两条命令中的一条。需 Python 3、venv 和 pip，首次启动会安装模拟器依赖。默认每 5 秒采样一次，按 Ctrl+C 停止。使用独立演示设备编号，便于区分来源。
 
 ```bash
-# 1. 确保本机 MySQL 8 (:3306)、Redis 7 (:6379)、Mosquitto/EMQX (:1883) 已启动
-#    （也可只拉起基础设施：docker compose up -d mysql redis emqx）
-
-# 2. 导入建表脚本（首次）
-set -a && source .env && set +a
-MYSQL_PWD="$DB_PASS" mysql --default-character-set=utf8mb4 -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$DB_NAME" < backend/src/main/resources/db/schema.sql
-
-# 3. 终端 1：启动 Spring Boot 后端（注意：Linux 下务必通过 ./start.sh 启动，内置 -Djava.net.preferIPv4Stack=true）
-cd backend && ./start.sh       # Windows 使用 .\start.bat
-
-# 4. 终端 2：启动 Python 模拟设备
-cd simulator && ./start.sh     # Windows 使用 .\start.bat
-
-# 5. 终端 3：启动 Vue 3 前端开发服务器（http://localhost:5173）
-cd frontend && ./start.sh      # Windows 使用 .\start.bat
+./simulator/start.sh --mode mqtt --host 127.0.0.1 --device-id DEMO-001
+# 或使用备用链路，按实际后端端口调整地址
+./simulator/start.sh --mode http --http-url http://127.0.0.1:8080/api/telemetry --device-id DEMO-001
 ```
 
-### 子服务与验证文档
+- MQTT 发布到 `device/{deviceId}/telemetry`，后端按 QoS 1 订阅。HTTP 备用入口为 `POST /api/telemetry`。两者都接收 `deviceId`、`temperature`（℃）、`humidity`（%）和 `timestamp`（Unix 毫秒）的 JSON 对象。
+- 首次有效上报会登记设备。按设备编号和采集时间去重。默认超过 90 秒未收到新上报显示“设备离线”，采集时间与服务端时间偏差超过 90 秒时标记数据过期。核对设备时钟后再解释曲线和当日统计。
+- 浏览器登录、退出、问答和管理写请求需带 `X-Requested-With: XMLHttpRequest`，登录后保留会话 Cookie。设备上报和 `GET /api/health` 免登录。只在可信网络中开放设备入口。详见[后端接口](backend/README.md)和[前端说明](frontend/README.md)。
 
-- 后端文档：[backend/README.md](file:///home/hatch/workspace/smart-hardware-platform/backend/README.md)
-- 前端文档：[frontend/README.md](file:///home/hatch/workspace/smart-hardware-platform/frontend/README.md)
-- 模拟器文档：[simulator/README.md](file:///home/hatch/workspace/smart-hardware-platform/simulator/README.md)
-- 固件与硬件接线文档：[firmware/README.md](file:///home/hatch/workspace/smart-hardware-platform/firmware/README.md)
-- 第 1 阶段实测验证报告：[docs/phase1-verify.md](file:///home/hatch/workspace/smart-hardware-platform/docs/phase1-verify.md)
-- 第 2 阶段实测验证报告：[docs/phase2-verify.md](file:///home/hatch/workspace/smart-hardware-platform/docs/phase2-verify.md)
-- 第 3 阶段实测验证报告：[docs/phase3-verify.md](file:///home/hatch/workspace/smart-hardware-platform/docs/phase3-verify.md)
+## 五分钟演示
 
----
+演示前在独立库中让模拟器持续上报，确认选中 `DEMO-001`。若只展示预置数据，说明数据来源和采集时间，跳过等待新告警的环节。
 
-## 8. 阶段规划
+| 时间 | 操作与讲解 |
+| --- | --- |
+| 0:00–1:00 | 用 `viewer` 登录，选择设备。对照最近采集时间、今日统计和趋势图，说明温度看左轴、湿度看右轴，红点是统计异常。 |
+| 1:00–2:00 | 在“数据问答”选择“最近一次上报时间”，与“最近记录”核对，点击“导出近一小时”。说明只读用户可以导出，随后退出。 |
+| 2:00–3:00 | 用 `admin` 登录。在“设备管理”打开演示设备的“告警阈值”，记下原设置。临时把温度上限调到当前读数以下，保持上限高于下限并保存。 |
+| 3:00–4:00 | 若连续 3 次同向超限，在“告警中心”确认告警。恢复原阈值，原先使用默认值时点击“恢复默认”，再点击“标记已解决”。说明默认冷却为 10 分钟，修改或恢复阈值会清空该设备的计数与冷却。 |
+| 4:00–5:00 | 打开“异常检测”，说明固定 3σ 和孤立森林都命中时优先复核，单法命中时观察。样本不足或无命中时如实展示空态。最后在“操作日志”核对刚才的导出与管理动作。 |
 
-- **第 1 阶段（已完成）**：模拟设备 → MQTT/HTTP → Spring Boot → MySQL → Vue 3 看板端到端骨架、校验与去重单测。
-- **第 2 阶段（已完成）**：阈值告警引擎、Redis 热点最新值缓存与降级回填、设备增删改查与删除保护、模拟器断网补发、STM32 固件代码交付。
-- **第 3 阶段（已完成）**：固定 3σ + 纯 Java 二维孤立森林异常检测、受限模板问答、历史曲线图例重叠修复与异常打点、Docker Compose 全套一键编排与部署文档准备。
+## 相对 v3 和 v4 的变化
+
+- **从 v3 升级**保留双通道上报、Redis 故障时回查 MySQL、告警防抖、双算法检测和模板问答。增加双角色登录、设备独立阈值、操作日志、Excel 导出、异常复核分级和移动端布局。
+- **参考 v4**后将调度线程池默认设为 3，统一“固定 3σ”用语，修正改阈值后旧冷却仍生效及会话过期时写请求无法返回登录页的问题。保留前台每 5 秒轮询，趋势范围为 15 分钟、30 分钟或 1 小时。未引入免登录管理员模式、设备令牌要求或固件变更。
+
+## 验收命令
+
+```bash
+(cd backend && mvn test)
+(cd frontend && npm ci && npm test && npm run build)
+```
+
+本工作区已准备离线依赖，后端改用 `cd backend && mvn -o -Dmaven.repo.local=/tmp/m2v5 test`。本轮执行结果和未验证项见 [REPORT-V5.md](REPORT-V5.md)。

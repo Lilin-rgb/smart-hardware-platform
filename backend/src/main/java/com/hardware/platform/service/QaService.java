@@ -1,19 +1,18 @@
 package com.hardware.platform.service;
 
 import com.hardware.platform.common.BizException;
-import com.hardware.platform.common.DateTimeParser;
 import com.hardware.platform.dto.AlertStatsVO;
 import com.hardware.platform.dto.AnomalyStatsVO;
 import com.hardware.platform.dto.DailyStatsVO;
 import com.hardware.platform.dto.DeviceVO;
-import com.hardware.platform.dto.PageResult;
+import com.hardware.platform.dto.InputLimits;
+import com.hardware.platform.dto.PageVO;
 import com.hardware.platform.dto.QaRequest;
-import com.hardware.platform.dto.QaResponse;
+import com.hardware.platform.dto.QaVO;
 import com.hardware.platform.entity.Alert;
 import com.hardware.platform.entity.AnomalyRecord;
 import com.hardware.platform.entity.Telemetry;
 import com.hardware.platform.mapper.TelemetryMapper;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
@@ -31,20 +30,6 @@ import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/**
- * 受限模板规则问答服务（不接入外部大模型 API）：
- * <p>
- * 仅通过确定性规则解析平台预设问题，并严格基于 MySQL 真实查询结果作答；
- * 当问题无法解析、目标设备不存在或数据库暂无数据时，明确说明答不出，绝不编造任何数值。
- * <p>
- * 支持意图：
- * 1. LAST_REPORT_TIME：某设备最近一次上报时间；
- * 2. RECENT_ALERTS：最近告警 / 未处理告警查询；
- * 3. RECENT_ANOMALIES：最近异常检测记录与统计；
- * 4. DEVICE_STATUS：哪些设备在线 / 离线；
- * 5. TODAY_EXTREMES：今天最高 / 最低 / 平均温湿度；
- * 6. CURRENT_READING：某设备现在温度 / 湿度多少。
- */
 @Service
 public class QaService {
 
@@ -56,11 +41,11 @@ public class QaService {
     public static final String INTENT_RECENT_ANOMALIES = "RECENT_ANOMALIES";
     public static final String INTENT_UNSUPPORTED = "UNSUPPORTED";
 
+    private static final int INVALID_QUESTION = 40041;
+    private static final int RECENT_LIMIT = 5;
+    private static final int MIN_NAME_LENGTH = 2;
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
-    /**
-     * 匹配显式设备编号样式（如 DEV-001、STM32-LAB-01、NODE_02）。
-     */
     private static final Pattern EXPLICIT_DEVICE_ID_PATTERN =
             Pattern.compile("(?i)(?<![A-Za-z0-9])([A-Za-z]{2,16}[_-][A-Za-z0-9_-]*\\d[A-Za-z0-9_-]*)(?![A-Za-z0-9])");
 
@@ -71,7 +56,7 @@ public class QaService {
     );
 
     private static final Pattern RECENT_ALERT_PATTERN = Pattern.compile(
-            "(最近|最新|近期|当前|未处理|待确认|已确认|今日|今天|有哪些|查看|查一下|列出|多少).*(告警|报警|预警)"
+            "(最近|最新|近期|当前|未解决|未处理|待确认|已确认|今日|今天|有哪些|查看|查一下|列出|多少).*(告警|报警|预警)"
                     + "|(告警|报警|预警).*(记录|列表|情况|统计|有哪些|多少|最新|最近)"
     );
 
@@ -112,20 +97,11 @@ public class QaService {
     private final AnomalyDetectionService anomalyDetectionService;
     private final Clock clock;
 
-    @Autowired
     public QaService(TelemetryService telemetryService,
                      TelemetryMapper telemetryMapper,
                      AlertService alertService,
-                     AnomalyDetectionService anomalyDetectionService) {
-        this(telemetryService, telemetryMapper, alertService, anomalyDetectionService,
-                Clock.system(DateTimeParser.DEFAULT_ZONE));
-    }
-
-    QaService(TelemetryService telemetryService,
-              TelemetryMapper telemetryMapper,
-              AlertService alertService,
-              AnomalyDetectionService anomalyDetectionService,
-              Clock clock) {
+                     AnomalyDetectionService anomalyDetectionService,
+                     Clock clock) {
         this.telemetryService = telemetryService;
         this.telemetryMapper = telemetryMapper;
         this.alertService = alertService;
@@ -133,9 +109,9 @@ public class QaService {
         this.clock = clock;
     }
 
-    public QaResponse answer(QaRequest request) {
+    public QaVO answer(QaRequest request) {
         if (request == null || request.getQuestion() == null || request.getQuestion().isBlank()) {
-            throw new BizException(40041, "问题内容 question 不能为空");
+            throw new BizException(INVALID_QUESTION, "问题不能为空");
         }
 
         String rawQuestion = request.getQuestion().trim();
@@ -168,25 +144,25 @@ public class QaService {
 
         String fallback = "抱歉，当前受限问答仅支持查询平台数据库中的真实设备、温湿度、告警与异常信息，暂时无法解析您的问题。"
                 + "请尝试如下提问方式：" + String.join("、", SUPPORTED_EXAMPLES) + "。";
-        return QaResponse.unsupported(rawQuestion, fallback, SUPPORTED_EXAMPLES);
+        return QaVO.unsupported(rawQuestion, fallback, SUPPORTED_EXAMPLES);
     }
 
-    private QaResponse handleCurrentReading(String question, String normalized,
-                                            DeviceResolution deviceRes, List<DeviceVO> devices) {
+    private QaVO handleCurrentReading(String question, String normalized,
+                                      DeviceResolution deviceRes, List<DeviceVO> devices) {
         if (deviceRes.unknownExplicitId != null) {
-            return QaResponse.answered(question, INTENT_CURRENT_READING, false,
+            return QaVO.answered(question, INTENT_CURRENT_READING, false,
                     "数据库中未找到设备 " + deviceRes.unknownExplicitId + "，无法查询当前温湿度。",
                     null, SUPPORTED_EXAMPLES);
         }
         DeviceVO target = deviceRes.device;
         if (target == null) {
-            return QaResponse.answered(question, INTENT_CURRENT_READING, false,
+            return QaVO.answered(question, INTENT_CURRENT_READING, false,
                     buildMissingDeviceHint(devices, "现在温度多少"), null, SUPPORTED_EXAMPLES);
         }
 
         List<Telemetry> latestList = telemetryMapper.selectRecentByDevice(target.getDeviceId(), 1);
         if (latestList == null || latestList.isEmpty()) {
-            return QaResponse.answered(question, INTENT_CURRENT_READING, false,
+            return QaVO.answered(question, INTENT_CURRENT_READING, false,
                     String.format("设备 %s 暂无任何遥测上报数据，无法获取当前温湿度。", formatDeviceName(target)),
                     Map.of("deviceId", target.getDeviceId()), SUPPORTED_EXAMPLES);
         }
@@ -204,15 +180,15 @@ public class QaService {
         String statusText = "online".equalsIgnoreCase(target.getStatus()) ? "在线" : "离线";
         String answer;
         if (askTemp && !askHum) {
-            answer = String.format("设备 %s（%s）最新采集时间为 %s，当前温度为 %s℃（同时测得湿度 %s%%）。",
+            answer = String.format("设备 %s（%s）最新采集时间为 %s，采集温度为 %s℃（同时测得湿度 %s%%）。",
                     formatDeviceName(target), statusText, timeStr,
                     fmtDecimal(latest.getTemperature()), fmtDecimal(latest.getHumidity()));
         } else if (askHum && !askTemp) {
-            answer = String.format("设备 %s（%s）最新采集时间为 %s，当前湿度为 %s%%（同时测得温度 %s℃）。",
+            answer = String.format("设备 %s（%s）最新采集时间为 %s，采集湿度为 %s%%（同时测得温度 %s℃）。",
                     formatDeviceName(target), statusText, timeStr,
                     fmtDecimal(latest.getHumidity()), fmtDecimal(latest.getTemperature()));
         } else {
-            answer = String.format("设备 %s（%s）最新采集时间为 %s，当前温度 %s℃，湿度 %s%%。",
+            answer = String.format("设备 %s（%s）最新采集时间为 %s，采集温度 %s℃，湿度 %s%%。",
                     formatDeviceName(target), statusText, timeStr,
                     fmtDecimal(latest.getTemperature()), fmtDecimal(latest.getHumidity()));
         }
@@ -224,13 +200,13 @@ public class QaService {
         data.put("temperature", latest.getTemperature());
         data.put("humidity", latest.getHumidity());
         data.put("recordedAt", timeStr);
-        return QaResponse.answered(question, INTENT_CURRENT_READING, true, answer, data, SUPPORTED_EXAMPLES);
+        return QaVO.answered(question, INTENT_CURRENT_READING, true, answer, data, SUPPORTED_EXAMPLES);
     }
 
-    private QaResponse handleTodayExtremes(String question, String normalized,
-                                           DeviceResolution deviceRes, List<DeviceVO> devices) {
+    private QaVO handleTodayExtremes(String question, String normalized,
+                                     DeviceResolution deviceRes, List<DeviceVO> devices) {
         if (deviceRes.unknownExplicitId != null) {
-            return QaResponse.answered(question, INTENT_TODAY_EXTREMES, false,
+            return QaVO.answered(question, INTENT_TODAY_EXTREMES, false,
                     "数据库中未找到设备 " + deviceRes.unknownExplicitId + "，无法统计今日温湿度极值。",
                     null, SUPPORTED_EXAMPLES);
         }
@@ -257,7 +233,7 @@ public class QaService {
         }
 
         if (stats == null || stats.getSampleCount() <= 0 || stats.getMaxTemperature() == null) {
-            return QaResponse.answered(question, INTENT_TODAY_EXTREMES, false,
+            return QaVO.answered(question, INTENT_TODAY_EXTREMES, false,
                     String.format("%s 今日（%s）暂无遥测数据，无法统计最高/最低温湿度。", scopeLabel, today),
                     Map.of("date", today.toString(), "sampleCount", 0), SUPPORTED_EXAMPLES);
         }
@@ -295,12 +271,12 @@ public class QaService {
         data.put("maxHumidity", stats.getMaxHumidity());
         data.put("minHumidity", stats.getMinHumidity());
         data.put("avgHumidity", stats.getAvgHumidity());
-        return QaResponse.answered(question, INTENT_TODAY_EXTREMES, true, sb.toString(), data, SUPPORTED_EXAMPLES);
+        return QaVO.answered(question, INTENT_TODAY_EXTREMES, true, sb.toString(), data, SUPPORTED_EXAMPLES);
     }
 
-    private QaResponse handleRecentAlerts(String question, String normalized, DeviceResolution deviceRes) {
+    private QaVO handleRecentAlerts(String question, String normalized, DeviceResolution deviceRes) {
         if (deviceRes.unknownExplicitId != null) {
-            return QaResponse.answered(question, INTENT_RECENT_ALERTS, false,
+            return QaVO.answered(question, INTENT_RECENT_ALERTS, false,
                     "数据库中未找到设备 " + deviceRes.unknownExplicitId + "，无法查询其告警记录。",
                     null, SUPPORTED_EXAMPLES);
         }
@@ -309,7 +285,7 @@ public class QaService {
         String filterDeviceId = deviceRes.explicitlyMentioned && deviceRes.device != null
                 ? deviceRes.device.getDeviceId() : null;
         String statusFilter = null;
-        boolean unresolvedOnly = normalized.contains("未处理");
+        boolean unresolvedOnly = normalized.contains("未解决") || normalized.contains("未处理");
         if (normalized.contains("待确认")) {
             statusFilter = Alert.STATUS_TRIGGERED;
             unresolvedOnly = false;
@@ -321,25 +297,23 @@ public class QaService {
             unresolvedOnly = false;
         }
 
-        List<Alert> rawAlerts = alertService.listAlerts(filterDeviceId, statusFilter, unresolvedOnly ? 50 : 5);
-        List<Alert> alerts = unresolvedOnly && rawAlerts != null
-                ? rawAlerts.stream().filter(a -> !Alert.STATUS_RESOLVED.equals(a.getStatus())).limit(5).toList()
-                : rawAlerts;
+        List<Alert> alerts = alertService.listAlerts(filterDeviceId,
+                unresolvedOnly ? AlertService.UNRESOLVED : statusFilter, RECENT_LIMIT);
         AlertStatsVO stats = alertService.getAlertStats(filterDeviceId);
         String scope = filterDeviceId != null ? "设备 " + filterDeviceId : "全平台";
 
         if (alerts == null || alerts.isEmpty()) {
-            String filterText = unresolvedOnly ? "未处理" : (statusFilter != null ? statusLabel(statusFilter) : "");
-            String msg = String.format("%s当前数据库中暂无%s告警记录（今日告警 %d 条，未处理 %d 条）。",
+            String filterText = unresolvedOnly ? "未解决" : (statusFilter != null ? statusLabel(statusFilter) : "");
+            String msg = String.format("%s当前数据库中暂无%s告警记录（今日告警 %d 条，未解决 %d 条）。",
                     scope, filterText,
                     stats != null ? stats.getTodayCount() : 0,
                     stats != null ? stats.getUnresolvedCount() : 0);
-            return QaResponse.answered(question, INTENT_RECENT_ALERTS, false, msg,
+            return QaVO.answered(question, INTENT_RECENT_ALERTS, false, msg,
                     Map.of("stats", stats, "alerts", List.of()), SUPPORTED_EXAMPLES);
         }
 
         StringBuilder sb = new StringBuilder();
-        sb.append(String.format("%s今日告警 %d 条、未处理 %d 条。最近 %d 条告警：",
+        sb.append(String.format("%s今日告警 %d 条、未解决 %d 条。最近 %d 条告警：",
                 scope,
                 stats != null ? stats.getTodayCount() : 0,
                 stats != null ? stats.getUnresolvedCount() : 0,
@@ -355,7 +329,7 @@ public class QaService {
                     metricZh,
                     fmtDecimal(a.getValue()), unit,
                     fmtDecimal(a.getThreshold()), unit,
-                    Alert.LEVEL_CRITICAL.equals(a.getLevel()) ? "严重" : "警告",
+                    Alert.LEVEL_CRITICAL.equals(a.getLevel()) ? "严重" : "预警",
                     statusLabel(a.getStatus())));
             if (i < alerts.size() - 1) {
                 sb.append("；");
@@ -366,29 +340,24 @@ public class QaService {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("stats", stats);
         data.put("alerts", alerts);
-        return QaResponse.answered(question, INTENT_RECENT_ALERTS, true, sb.toString(), data, SUPPORTED_EXAMPLES);
+        return QaVO.answered(question, INTENT_RECENT_ALERTS, true, sb.toString(), data, SUPPORTED_EXAMPLES);
     }
 
-    private QaResponse handleRecentAnomalies(String question, DeviceResolution deviceRes) {
+    private QaVO handleRecentAnomalies(String question, DeviceResolution deviceRes) {
         if (deviceRes.unknownExplicitId != null) {
-            return QaResponse.answered(question, INTENT_RECENT_ANOMALIES, false,
+            return QaVO.answered(question, INTENT_RECENT_ANOMALIES, false,
                     "数据库中未找到设备 " + deviceRes.unknownExplicitId + "，无法查询其异常检测记录。",
                     null, SUPPORTED_EXAMPLES);
         }
-        if (anomalyDetectionService == null) {
-            return QaResponse.answered(question, INTENT_RECENT_ANOMALIES, false,
-                    "当前异常检测服务未启用，暂无异常记录。", null, SUPPORTED_EXAMPLES);
-        }
-
         String filterDeviceId = deviceRes.explicitlyMentioned && deviceRes.device != null
                 ? deviceRes.device.getDeviceId() : null;
         AnomalyStatsVO stats = anomalyDetectionService.getAnomalyStats(filterDeviceId);
-        PageResult<AnomalyRecord> page = anomalyDetectionService.listAnomalies(filterDeviceId, null, null, null, 1, 5);
+        PageVO<AnomalyRecord> page = anomalyDetectionService.listAnomalies(filterDeviceId, null, null, null, 1, RECENT_LIMIT);
         List<AnomalyRecord> list = page.getRecords();
         String scope = filterDeviceId != null ? "设备 " + filterDeviceId : "全平台";
 
         if (list == null || list.isEmpty()) {
-            return QaResponse.answered(question, INTENT_RECENT_ANOMALIES, false,
+            return QaVO.answered(question, INTENT_RECENT_ANOMALIES, false,
                     String.format("%s当前暂无统计异常检测记录（今日 0 条，累计 0 条）。", scope),
                     Map.of("stats", stats, "records", List.of()), SUPPORTED_EXAMPLES);
         }
@@ -406,7 +375,7 @@ public class QaService {
                     r.getDeviceId(),
                     fmtDecimal(r.getTemperature()),
                     fmtDecimal(r.getHumidity()),
-                    methodLabel(r.getMethod())));
+                    methodLabel(r.getMethod()) + "，" + r.getGrade()));
             if (i < list.size() - 1) {
                 sb.append("；");
             }
@@ -416,12 +385,12 @@ public class QaService {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("stats", stats);
         data.put("records", list);
-        return QaResponse.answered(question, INTENT_RECENT_ANOMALIES, true, sb.toString(), data, SUPPORTED_EXAMPLES);
+        return QaVO.answered(question, INTENT_RECENT_ANOMALIES, true, sb.toString(), data, SUPPORTED_EXAMPLES);
     }
 
-    private QaResponse handleDeviceStatus(String question, String normalized, List<DeviceVO> devices) {
+    private QaVO handleDeviceStatus(String question, String normalized, List<DeviceVO> devices) {
         if (devices == null || devices.isEmpty()) {
-            return QaResponse.answered(question, INTENT_DEVICE_STATUS, false,
+            return QaVO.answered(question, INTENT_DEVICE_STATUS, false,
                     "数据库中暂无已登记设备。", Map.of("online", List.of(), "offline", List.of()), SUPPORTED_EXAMPLES);
         }
 
@@ -466,18 +435,18 @@ public class QaService {
         data.put("offlineCount", offline.size());
         data.put("onlineDevices", online);
         data.put("offlineDevices", offline);
-        return QaResponse.answered(question, INTENT_DEVICE_STATUS, true, answer, data, SUPPORTED_EXAMPLES);
+        return QaVO.answered(question, INTENT_DEVICE_STATUS, true, answer, data, SUPPORTED_EXAMPLES);
     }
 
-    private QaResponse handleLastReportTime(String question, DeviceResolution deviceRes, List<DeviceVO> devices) {
+    private QaVO handleLastReportTime(String question, DeviceResolution deviceRes, List<DeviceVO> devices) {
         if (deviceRes.unknownExplicitId != null) {
-            return QaResponse.answered(question, INTENT_LAST_REPORT_TIME, false,
+            return QaVO.answered(question, INTENT_LAST_REPORT_TIME, false,
                     "数据库中未找到设备 " + deviceRes.unknownExplicitId + "，无法查询其最近上报时间。",
                     null, SUPPORTED_EXAMPLES);
         }
         DeviceVO target = deviceRes.device;
         if (target == null) {
-            return QaResponse.answered(question, INTENT_LAST_REPORT_TIME, false,
+            return QaVO.answered(question, INTENT_LAST_REPORT_TIME, false,
                     buildMissingDeviceHint(devices, "最近一次上报时间"), null, SUPPORTED_EXAMPLES);
         }
 
@@ -486,7 +455,7 @@ public class QaService {
         LocalDateTime lastSeen = target.getLastSeen();
 
         if (lastSeen == null && latest == null) {
-            return QaResponse.answered(question, INTENT_LAST_REPORT_TIME, false,
+            return QaVO.answered(question, INTENT_LAST_REPORT_TIME, false,
                     String.format("设备 %s 从未上报过数据，暂无最近一次上报时间。", formatDeviceName(target)),
                     Map.of("deviceId", target.getDeviceId()), SUPPORTED_EXAMPLES);
         }
@@ -510,15 +479,9 @@ public class QaService {
         data.put("status", target.getStatus());
         data.put("lastSeen", lastSeen != null ? formatTime(lastSeen) : null);
         data.put("latestRecordedAt", latest != null ? formatTime(latest.getRecordedAt()) : null);
-        return QaResponse.answered(question, INTENT_LAST_REPORT_TIME, true, sb.toString(), data, SUPPORTED_EXAMPLES);
+        return QaVO.answered(question, INTENT_LAST_REPORT_TIME, true, sb.toString(), data, SUPPORTED_EXAMPLES);
     }
 
-    /**
-     * 从用户问题中解析目标设备：
-     * 1. 优先按最长匹配从已登记设备的 deviceId 或 name 中识别；
-     * 2. 若问题中显式出现形如 DEV-999 的编号但数据库不存在，则记录 unknownExplicitId，绝不静默回退到其他设备；
-     * 3. 未显式提及设备时，优先采用前端上下文 defaultDeviceId，其次单设备库自动选用唯一设备。
-     */
     private DeviceResolution resolveDevice(String rawQuestion, String defaultDeviceId, List<DeviceVO> devices) {
         if (devices == null) {
             devices = List.of();
@@ -538,7 +501,7 @@ public class QaService {
 
         // 尝试按设备名称匹配
         for (DeviceVO d : devices) {
-            if (d.getName() != null && d.getName().trim().length() >= 2
+            if (d.getName() != null && d.getName().trim().length() >= MIN_NAME_LENGTH
                     && lowerQuestion.contains(d.getName().trim().toLowerCase(Locale.ROOT))) {
                 return new DeviceResolution(d, true, null);
             }
@@ -591,7 +554,7 @@ public class QaService {
     }
 
     private String fmtDecimal(BigDecimal val) {
-        return val == null ? "--" : val.setScale(2, RoundingMode.HALF_UP).toPlainString();
+        return val == null ? "--" : val.setScale(InputLimits.SCALE, RoundingMode.HALF_UP).toPlainString();
     }
 
     private String formatTime(LocalDateTime dt) {

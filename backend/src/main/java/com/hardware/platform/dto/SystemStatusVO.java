@@ -2,9 +2,6 @@ package com.hardware.platform.dto;
 
 import java.time.LocalDateTime;
 
-/**
- * 系统运行状态视图对象，供前端顶部导航栏展示 MQTT 连接状态灯与基础诊断信息。
- */
 public class SystemStatusVO {
 
     private boolean mqttConnected;

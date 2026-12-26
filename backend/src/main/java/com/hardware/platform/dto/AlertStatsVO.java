@@ -1,8 +1,5 @@
 package com.hardware.platform.dto;
 
-/**
- * 告警统计视图对象（对应 GET /api/alerts/stats）。
- */
 public class AlertStatsVO {
 
     private String deviceId;

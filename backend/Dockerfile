@@ -15,7 +15,7 @@ FROM eclipse-temurin:17-jre-alpine
 WORKDIR /app
 
 ENV TZ=Asia/Shanghai
-RUN apk add --no-cache tzdata wget \
+RUN apk add --no-cache tzdata wget fontconfig font-dejavu \
     && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && echo "Asia/Shanghai" > /etc/timezone
 

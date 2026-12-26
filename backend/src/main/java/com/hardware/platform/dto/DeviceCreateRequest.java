@@ -1,9 +1,9 @@
 package com.hardware.platform.dto;
 
-/**
- * 新增设备请求体（对应 POST /api/devices）。
- */
-public class DeviceCreateRequest {
+import com.hardware.platform.common.RequestBean;
+import org.springframework.validation.Errors;
+
+public class DeviceCreateRequest implements RequestBean {
 
     private String deviceId;
     private String name;
@@ -40,5 +40,11 @@ public class DeviceCreateRequest {
 
     public void setLocation(String location) {
         this.location = location;
+    }
+
+    @Override
+    public void validate(Errors errors) {
+        InputLimits.validateDeviceId(errors, deviceId);
+        InputLimits.validateLabel(errors, name, location);
     }
 }
